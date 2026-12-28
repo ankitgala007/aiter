@@ -105,6 +105,22 @@ def table(lay: Layout, b_phase, b_q0, s_phase, s_q0):
     return t.view(np.int32)
 
 
+def unit_slots(lay: Layout, b_phase, b_q0, s_phase, s_q0):
+    """([E NC KA] granule of B, [E NC KA] 1 KiB slot of scales) of each unit,
+    in (e, c, a) order, as ``_place`` scatters them."""
+    order = lay.order()
+    b = np.empty(order.size, dtype=np.int64)
+    s = np.empty(order.size, dtype=np.int64)
+    g = np.arange(order.shape[1])
+    gs = g // SC_PER_GRAN
+    for d in range(2):
+        b[order[d]] = 2 * g + granule_bit(d, g, b_phase, b_q0)
+        s[order[d]] = (2 * gs + granule_bit(d, gs, s_phase, s_q0)) * SC_PER_GRAN + (
+            g % SC_PER_GRAN
+        )
+    return b, s
+
+
 def _span(t: torch.Tensor):
     """Bytes (lo, hi) of the device allocation holding ``t``: the probe may
     read them. ``t``'s own bytes when the runtime does not say."""
@@ -182,7 +198,7 @@ def _scatter(dst: torch.Tensor, units: torch.Tensor, phase, q0) -> None:
 
 def _place(w, w_scales, E, N, K):
     """Re-lay ``w`` / ``w_scales`` (contiguous uint8) in place; their phase
-    table, or None."""
+    table and ``unit_slots``, or None."""
     probes = []
     for t in (w, w_scales):
         phase, weak, agree, rotations = _probe(t)
@@ -216,6 +232,7 @@ def _place(w, w_scales, E, N, K):
         _scatter(t, units.view(2, -1, GRAN), ph, q)
         del units
     tab = table(lay, probes[0][0], qb, probes[1][0], qs)
+    units = unit_slots(lay, probes[0][0], qb, probes[1][0], qs)
     torch.cuda.synchronize()
     logger.info(
         "[iod_locality] placed weight %s in place: %d + %d pages, weak %d + %d, "
@@ -228,7 +245,7 @@ def _place(w, w_scales, E, N, K):
         min(p[2].min() for p in probes),
         probes[0][3],
     )
-    return torch.from_numpy(np.ascontiguousarray(tab).reshape(-1)).to(w.device)
+    return torch.from_numpy(np.ascontiguousarray(tab).reshape(-1)).to(w.device), units
 
 
 def try_place(raw_w, raw_s, e, interleave):
@@ -246,8 +263,9 @@ def try_place(raw_w, raw_s, e, interleave):
     n, k = raw_w.shape[1], 2 * raw_w.shape[2]
     if _storage_unfit(w) or _storage_unfit(scale):
         return None
-    tab = _place(w.view(torch.uint8), scale.view(torch.uint8), e, n, k)
-    if tab is None:
+    placed = _place(w.view(torch.uint8), scale.view(torch.uint8), e, n, k)
+    if placed is None:
         return None
-    register(w, scale, n, k, phase=tab, w13=interleave)
+    tab, units = placed
+    register(w, scale, n, k, phase=tab, w13=interleave, units=units)
     return w, scale

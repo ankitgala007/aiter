@@ -81,6 +81,10 @@ _MIN_HIP_RUNTIME = (7, 17, 26405)
 # alive while the weight's storage lives, and is dropped when that storage is
 # freed, before its address can be reused.
 _PLACED = {}
+# LOC1 placed weight address -> its (B granule, scale slot) of each unit, host
+# arrays; _UNIT_INDEX holds their device copies once experts are read/written.
+_LOC1_UNITS = {}
+_UNIT_INDEX = {}
 _WARNED = set()
 _NOTED = set()
 
@@ -88,6 +92,7 @@ _NOTED = set()
 def _drop(key, entry) -> None:
     if _PLACED.get(key) is entry:
         del _PLACED[key]
+        _drop_units(key)
 
 
 def supported(N, K) -> bool:
@@ -577,12 +582,109 @@ def phase_table(weight):
     return _PLACED[weight.data_ptr()][3]
 
 
-def register(weight, scale, N, K, phase=None, *, w13=True) -> None:
-    """Record ``weight`` / ``scale`` as placed for ``lookup``."""
+def register(weight, scale, N, K, phase=None, *, w13=True, units=None) -> None:
+    """Record ``weight`` / ``scale`` as placed for ``lookup``. LOC1 passes its
+    ``phase`` table and ``units``, each unit's (B granule, scale slot)."""
     key = weight.data_ptr()
     entry = (scale, N, K, phase, int(weight.shape[0]), w13)
     _PLACED[key] = entry
+    _drop_units(key)
+    if units is not None:
+        _LOC1_UNITS[key] = units
     weakref.finalize(weight.untyped_storage(), _drop, key, entry)
+
+
+def _drop_units(key) -> None:
+    _LOC1_UNITS.pop(key, None)
+    _UNIT_INDEX.pop(key, None)
+
+
+def _device_units(units, E, device):
+    return tuple(torch.from_numpy(u.reshape(E, -1)).to(device) for u in units)
+
+
+@functools.cache
+def _compact_index(E, N, K, device):
+    return _device_units(unit_slots(E, N, K), E, device)
+
+
+def _unit_index(weight, entry):
+    """[E, NC KA] B granules and scale slots of each expert's units, (c, a)
+    order, on the weight's device: built on first use, kept with the weight."""
+    _, N, K, phase, E, _ = entry
+    if phase is None:
+        return _compact_index(E, N, K, weight.device)
+    key = weight.data_ptr()
+    index = _UNIT_INDEX.get(key)
+    if index is None:
+        if key not in _LOC1_UNITS:
+            raise ValueError(
+                f"[iod_locality] LOC1 weight {tuple(weight.shape)} was registered "
+                "without its units"
+            )
+        index = _UNIT_INDEX[key] = _device_units(_LOC1_UNITS[key], E, weight.device)
+    return index
+
+
+def _stock_units(weight, scale, n, N, K):
+    """[n, NC, KA, unit bytes] views of ``n`` experts' stock shuffled weight
+    [n, N, K/2] and scale [n, N/32, K] (``moe_shuffle_weight`` /
+    ``moe_shuffle_scale``, gate/up interleaved as placed)."""
+    nc, ka = N // UNIT_N, K // UNIT_K
+    w = weight.view(torch.uint8).view(n, nc, 16, ka, GRAN // 16)
+    s = scale.view(torch.uint8).view(n, nc, 8, ka, SC_UNIT // 8)
+    return w.permute(0, 1, 3, 2, 4), s.permute(0, 1, 3, 2, 4)
+
+
+def _experts_of(weight, scale, experts, w, s):
+    """The placed pair's (B units, scale units) of ``experts`` and the stock
+    views of ``w`` / ``s``, after checking the operands."""
+    entry = _PLACED.get(weight.data_ptr()) if _PLACED else None
+    if entry is None or entry[0].data_ptr() != scale.data_ptr():
+        raise ValueError(
+            f"[iod_locality] weight {tuple(weight.shape)} and this scale are not "
+            "IOD-placed together"
+        )
+    n, N, K = len(experts), entry[1], entry[2]
+    if tuple(w.shape) != (n, N, K // 2) or s.numel() != n * N * K // 32:
+        raise ValueError(
+            f"[iod_locality] {n} experts take [{n}, {N}, {K // 2}] weights and "
+            f"[{n}, {N // 32}, {K}] scales, got {tuple(w.shape)} and "
+            f"{tuple(s.shape)}"
+        )
+    b, sc = (u[experts] for u in _unit_index(weight, entry))
+    return b, sc, _stock_units(w, s, n, N, K)
+
+
+_IO_EXPERTS = 8
+
+
+def read_experts(weight, scale, experts, out_w, out_s) -> None:
+    """Copy ``experts`` of placed ``weight`` / ``scale`` into ``out_w``
+    [n, N, K/2] / ``out_s`` [n, N/32, K] in the stock shuffled layout an
+    unplaced pair of the same stage holds, e.g. to move experts between ranks
+    whose placements differ. ``experts``: distinct indices in [0, E), on the
+    weight's device. Copied in chunks of up to 8 experts."""
+    b, sc, (dst_w, dst_s) = _experts_of(weight, scale, experts, out_w, out_s)
+    w = weight.view(torch.uint8).view(-1, GRAN)
+    s = scale.view(torch.uint8).view(-1, SC_UNIT)
+    for i in range(0, len(experts), _IO_EXPERTS):
+        sl = slice(i, i + _IO_EXPERTS)
+        dst_w[sl].copy_(w[b[sl]].view(dst_w[sl].shape))
+        dst_s[sl].copy_(s[sc[sl]].view(dst_s[sl].shape))
+
+
+def write_experts(weight, scale, experts, src_w, src_s) -> None:
+    """Write ``src_w`` / ``src_s`` (stock shuffled, as ``read_experts`` gives)
+    into ``experts`` of placed ``weight`` / ``scale``, in place, in chunks of
+    up to 8 experts. ``experts`` as in ``read_experts``."""
+    b, sc, (src_wu, src_su) = _experts_of(weight, scale, experts, src_w, src_s)
+    w = weight.view(torch.uint8).view(-1, GRAN)
+    s = scale.view(torch.uint8).view(-1, SC_UNIT)
+    for i in range(0, len(experts), _IO_EXPERTS):
+        sl = slice(i, i + _IO_EXPERTS)
+        w.index_copy_(0, b[sl].reshape(-1), src_wu[sl].reshape(-1, GRAN))
+        s.index_copy_(0, sc[sl].reshape(-1), src_su[sl].reshape(-1, SC_UNIT))
 
 
 def live_layout_mask(device, experts, n, k):
