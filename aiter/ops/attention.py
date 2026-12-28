@@ -1093,6 +1093,9 @@ def pa_decode_bf16(
         With checks disabled, no allocation and no sync with ``metadata`` and
         ``out`` given and by-value scales (CUDA-graph safe). Check mode also
         validates the scheduled page-table entries before launching.
+      * Optional full decode locality (gfx1250 B0+, 32 Q / 4 KV): build
+        metadata with :class:`PaDecodeBf16PageHomes` before graph capture.
+        The ordinary metadata builder does not survey or rearrange pages.
       * scales: ``query_scale``/``key_scale``/``value_scale`` as Python floats
         (graph-safe) or 1-element tensors (read on the host: a GPU tensor
         syncs); None = 1. ``softmax_scale`` by value. Logit = softmax_scale *
@@ -1298,6 +1301,7 @@ _PA_HM_META_STATUS = {
     4: "work-item capacity exceeded (empty schedule)",
     6: "requests dropped (length in [1, q_len) or more pages than row_stride; their rows are "
     "not written, the other requests are computed)",
+    7: "scheduled page outside the local Q1 page table or cache (no rows written)",
 }
 _PA_HM_INFO_DROPPED = 18  # dropped requests; [19]: the first dropped request (-1: none)
 # KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
@@ -1557,6 +1561,7 @@ class PaDecodeBf16Metadata:
     _staging: torch.Tensor | None = _field(default=None, repr=False)
     _info: torch.Tensor | None = _field(default=None, repr=False)
     _pad: int = _field(default=1, repr=False)  # build-time grid padding (GPU generator)
+    _locality: "_PaHmLocality | None" = _field(default=None, repr=False)
 
 
 def _pa_hm_cus(device: torch.device) -> int:
@@ -1737,6 +1742,8 @@ def _pa_hm_fill_gpu(
         meta.row_stride,
     )
     meta.batch = lens.numel()
+    if meta._locality is not None:
+        meta._locality.update(meta, lens)
 
 
 def _pa_hm_gpu_lens(context_lens, device) -> torch.Tensor:
@@ -2073,6 +2080,8 @@ def update_pa_decode_bf16_metadata_(
         copy on the current stream.
     Returns `metadata`."""
     fn = "update_pa_decode_bf16_metadata_"
+    if metadata._locality is not None:
+        metadata._locality.validate(metadata)
     if metadata.generator == "gpu":
         lens = _pa_hm_gpu_lens(context_lens, metadata._buffer.device)
         if not 1 <= lens.numel() <= metadata.max_batch:
@@ -2113,10 +2122,12 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
 
     Also returns dropped, first_dropped (-1 if none), split_rows, items, groups, max_items
     (largest item count per worker) and balanced (the cost-aware fill was chosen).
+    With local Q1 metadata, status 7 indicates an invalid scheduled page (no
+    output written), and paired_layers reports which layers used head pairs.
     """
     torch.cuda.current_stream().synchronize()
     w = metadata.info.tolist()
-    return {
+    result = {
         "status": w[0],
         "dropped": w[_PA_HM_INFO_DROPPED],
         "first_dropped": w[_PA_HM_INFO_DROPPED + 1] if w[_PA_HM_INFO_DROPPED] else -1,
@@ -2126,6 +2137,9 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
         "max_items": w[4],
         "balanced": bool(w[5]),
     }
+    if metadata._locality is not None:
+        result["paired_layers"] = metadata._locality.selected.tolist()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2152,6 +2166,321 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
 # page * 256 + token), pa_decode_bf16_from_paged (paged cache conversion: migration, tests).
 # ---------------------------------------------------------------------------
 _PA_HM_OFFSETS: dict = {}
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm", fc_name="pa_decode_bf16_hm_survey", ffi_type="ctypes"
+)
+def _pa_hm_survey(
+    cache: torch.Tensor, latency: torch.Tensor, location: torch.Tensor
+) -> None: ...
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_local_records",
+    ffi_type="ctypes",
+)
+def _pa_hm_local_records(
+    base: torch.Tensor,
+    indices: torch.Tensor,
+    colors: torch.Tensor,
+    scores: torch.Tensor,
+    records: torch.Tensor,
+    table: torch.Tensor | None,
+    selected: torch.Tensor,
+    max_batch: int,
+    policy: int,
+) -> None: ...
+
+
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_local_asm",
+    ffi_type="ctypes",
+)
+def _pa_hm_local_asm(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    context_lens: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_indptr: torch.Tensor,
+    work_info: torch.Tensor,
+    split_o: torch.Tensor,
+    split_lse: torch.Tensor,
+    reduce_indptr: torch.Tensor,
+    reduce_partial_map: torch.Tensor,
+    request_table: torch.Tensor,
+    counters: torch.Tensor,
+    records: torch.Tensor,
+    out: torch.Tensor,
+    sinks: torch.Tensor | None,
+    status: torch.Tensor,
+    gate: torch.Tensor | None,
+    ring_slots: int,
+    fuse_mode: int,
+    timeout_us: int,
+    automatic: bool,
+    softmax_scale: float,
+    q_scale: float,
+    k_scale: float,
+    v_scale: float,
+    eps: float,
+) -> int: ...
+
+
+def _pa_hm_colors(cache: torch.Tensor) -> torch.Tensor:
+    """Classify a bounded slice of one pool. 2 means no reliable preference."""
+    pages, device = len(cache), cache.device
+    shards = min(32, max(1, pages // 256))
+    # Each line has its own launch: recover the eight actual XCCs before
+    # comparing two independent samples of four lines x four XCCs per side.
+    shape = (-(-pages // shards), shards, 8, 8, 8)
+    samples = torch.zeros(shape, dtype=torch.int32, device=device)
+    xcc = torch.empty(shape[1:], dtype=torch.int32, device=device)
+    _pa_hm_survey(cache, samples, xcc)
+    ids, order = xcc.sort(dim=-1)
+    blocks = torch.arange(8, device=device)
+    if not (ids == blocks).all():
+        raise RuntimeError("local Q1: page survey did not cover all eight XCCs")
+    latency = samples.gather(-1, order.expand_as(samples)).flatten(0, 1)[:pages]
+    halves = latency.view(pages, 8, 2, 4, 2, 4).transpose(3, 4).flatten(-2)
+    values = halves.sort(dim=-1).values
+    median2 = values[..., 7].long() + values[..., 8]
+    color = median2[:, 0, 0].argmin(dim=-1)
+    delta = median2[..., 1] - median2[..., 0]
+    even = (color[:, None] ^ (blocks & 1)) == 0
+    # Both samples must favor the alternating placement by at least two ticks.
+    margin = torch.where(even[..., None], delta, -delta)
+    strong = ((median2.amin(dim=-1) > 0) & (margin >= 4)).all(dim=(1, 2))
+    return torch.where(strong, color, 2).int()
+
+
+class PaDecodeBf16PageHomes:
+    """Opt-in locality for single-token full attention on gfx1250 B0+, SPX/NPS1.
+
+    Survey equal-sized 16 KiB-aligned FP8 head_major layer pools (>=1024 pages)
+    once, outside graph capture. Use the ordinary builder for other layouts,
+    platforms, masked streams or pools without suitable free-page placement.
+    Assign only *unused* IDs to logical pages before writing KV. This never
+    sorts an active block table or changes the existing KV layout::
+
+        homes = aiter.PaDecodeBf16PageHomes([kv0, kv1])
+        free_ids = homes.order_free_pages(free_ids)
+        # The allocator populates page_table from free_ids before the KV writer.
+        m = homes.metadata(page_table, max_batch=B, row_stride=page_table.size(1))
+        aiter.update_pa_decode_bf16_metadata_(m, lens)  # once per step
+        for q, kv in zip(queries, (kv0, kv1)):
+            out = aiter.pa_decode_bf16(q, kv[:, 0], kv[:, 1], page_table, lens,
+                                       0.125, None, kv_layout="head_major", metadata=m)
+
+    Keep the same storage for the graph lifetime. Refresh after changing
+    lengths or page IDs, before reading any layer; keep the IDs fixed until
+    all readers finish. Use separate metadata for concurrent streams and
+    re-survey after relocating a pool. Check metadata status outside capture.
+    """
+
+    def __init__(self, caches: list[torch.Tensor]):
+        if not 1 <= len(caches) <= 65535:
+            raise ValueError("local Q1: expected one or more layer pools")
+        require_gfx1250_asm("PaDecodeBf16PageHomes")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("local Q1: survey pools before graph capture")
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        if get_gfx_runtime() != "gfx1250" or _pa_hm_cus(self.device) != 256:
+            raise ValueError("local Q1 requires gfx1250 B0+ with 256 CUs")
+        self.caches = tuple(caches)
+        self.pages = caches[0].size(0)
+        self.layers = {c.data_ptr(): i for i, c in enumerate(caches)}
+        if len(self.layers) != len(caches):
+            raise ValueError("local Q1: duplicate layer pool")
+        for c in caches:
+            if (
+                c.device != self.device
+                or c.dtype != dtypes.fp8
+                or not c.is_contiguous()
+                or c.shape != (self.pages, 2, 4, _PA_HM_HEAD_BYTES)
+                or not 1024 <= self.pages < 2**31
+                or c.data_ptr() % _PA_HM_HEAD_BYTES
+            ):
+                raise ValueError(
+                    "local Q1 requires equal 16 KiB-aligned FP8 [P,2,4,16384] pools "
+                    "on the current device, P >= 1024"
+                )
+        self.colors = torch.empty(
+            (len(caches), self.pages), device=self.device, dtype=torch.int32
+        )
+        # Evict warm lines with unrelated, non-constant data. Never write to KV.
+        gen = torch.Generator(device=self.device).manual_seed(38)
+        for cache, colors in zip(self.caches, self.colors):
+            torch.empty(512 << 20, dtype=torch.uint8, device=self.device).random_(
+                0, 126, generator=gen
+            )
+            for part, dst in zip(cache.split(32768), colors.split(32768)):
+                dst.copy_(_pa_hm_colors(part))
+
+    def order_free_pages(self, free: torch.Tensor) -> torch.Tensor:
+        """Stable lexicographic ordering by the tuple of layer colors."""
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("local Q1: order free pages before graph capture")
+        if (
+            free.device != self.device
+            or free.ndim != 1
+            or free.dtype != torch.int32
+            or (free < 0).any()
+            or (free >= self.pages).any()
+            or free.unique().numel() != free.numel()
+        ):
+            raise ValueError("local Q1: expected unique, in-range int32 free page IDs")
+        for colors in reversed(self.colors.unbind()):
+            free = free[colors[free.long()].argsort(stable=True)]
+        return free
+
+    def metadata(
+        self,
+        kv_indices: torch.Tensor,
+        max_batch: int,
+        *,
+        row_stride: int = 0,
+        policy: str = "auto",
+    ) -> PaDecodeBf16Metadata:
+        """Build an empty GPU schedule for a fixed page-table buffer.
+
+        auto selects paired heads per layer with >=4 active requests and
+        >=95% matching 64-token chunks (unknowns count as misses), otherwise
+        the four-head loop. local and fixed force the same paired object for
+        A/B testing, with or without applying the per-worker majority vote.
+        """
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("local Q1: allocate metadata before graph capture")
+        if policy not in ("auto", "fixed", "local"):
+            raise ValueError(f"local Q1: unknown routing policy {policy!r}")
+        if not 1 <= max_batch <= _PA_HM_GPU_MAX:
+            raise ValueError("local Q1: max_batch must be in [1, 1024]")
+        m = get_pa_decode_bf16_metadata(
+            None,
+            1,
+            4,
+            num_workers=256,
+            cluster=16,
+            device=self.device,
+            max_batch=max_batch,
+            row_stride=row_stride,
+            counters=torch.zeros(
+                max_batch * (_PA_HM_COUNTER_BYTES // 4),
+                device=self.device,
+                dtype=torch.int32,
+            ),
+        )
+        m._locality = _PaHmLocality(self, m, kv_indices, policy)
+        return m
+
+
+class _PaHmLocality:
+    def __init__(self, homes, m, indices, policy):
+        self.homes = homes
+        self.indices = indices
+        self.identity = (indices.data_ptr(), indices.numel())
+        self.policy = {"fixed": 0, "local": 1, "auto": 2}[policy]
+        self.lens_ptr = None
+        self.validate(m)
+        layers = len(homes.caches)
+        kw = {"device": homes.device, "dtype": torch.int32}
+        self.scores = torch.empty((layers, 256, 4), **kw)
+        self.records = torch.empty((layers, 512, _PA_HM_RECORD_DWORDS), **kw)
+        self.selected = torch.zeros(layers, **kw)
+        self.table = None if policy == "auto" else torch.empty_like(m.request_table)
+
+    def validate(self, m):
+        idx = self.indices
+        if (
+            idx.device != self.homes.device
+            or idx.dtype != torch.int32
+            or not idx.is_contiguous()
+            or not 0 < idx.numel() < 2**31
+            or (idx.data_ptr(), idx.numel()) != self.identity
+            or torch.cuda.current_device() != self.homes.device.index
+            or self.homes.colors.shape != (len(self.homes.caches), self.homes.pages)
+        ):
+            raise ValueError("local Q1: expected the original int32 device page table")
+        if (
+            m.generator != "gpu"
+            or m.q_len != 1
+            or m.kv_heads != 4
+            or m.num_workers != 256
+            or m.window_left != -1
+            or m.cluster != 16
+            or m.use_q8
+            or m.use_h2
+            or m.records is None
+            or m.status is None
+            or m.fuse_mode not in ("last", "wait")
+            or not 3 <= m.ring_slots <= 6
+        ):
+            raise ValueError("local Q1: incompatible full decode metadata")
+
+    def update(self, m, lens):
+        _pa_hm_local_records(
+            m._buffer,
+            self.indices,
+            self.homes.colors,
+            self.scores,
+            self.records,
+            self.table,
+            self.selected,
+            m.max_batch,
+            self.policy,
+        )
+        self.lens_ptr = lens.data_ptr()
+        self.lens = lens  # Keep the storage live, including during graph replay.
+
+    def launch(
+        self, m, q, k, v, lens, indices, window_left, out, sink, gate, scales, eps
+    ):
+        self.validate(m)
+        layer = self.homes.layers.get(k.data_ptr())
+        if (
+            layer is None
+            or k.size(0) != self.homes.pages
+            or self.homes.caches[layer].data_ptr() != k.data_ptr()
+            or k.device != self.homes.device
+            or window_left != -1
+            or (indices.data_ptr(), indices.numel()) != self.identity
+            or lens.data_ptr() != self.lens_ptr
+            or lens.numel() != m.batch
+        ):
+            raise ValueError(
+                "local Q1: use the surveyed cache, updated lengths and bound page table"
+            )
+        return _pa_hm_local_asm(
+            q,
+            k,
+            v,
+            lens,
+            m.kv_indptr,
+            indices,
+            m.work_indptr,
+            m.work_info,
+            m.split_o,
+            m.split_lse,
+            m.reduce_indptr,
+            m.reduce_partial_map,
+            m.request_table if self.table is None else self.table,
+            m.counters,
+            self.records[layer],
+            out,
+            sink,
+            m.status,
+            gate,
+            m.ring_slots,
+            _PA_HM_MODES[m.fuse_mode],
+            int(m.timeout_us),
+            self.table is None,
+            *scales,
+            eps,
+        )
 
 
 def pa_decode_bf16_kv_offsets(device=None):
@@ -2617,6 +2946,32 @@ def _pa_decode_bf16_head_major(
         _pa_hm_check_pages(metadata, kv_indices, K.size(0))
     before = metadata.status.tolist() if check and metadata.status is not None else None
     require_gfx1250_asm("pa_decode_bf16_asm")
+    if metadata._locality is not None:
+        code = metadata._locality.launch(
+            metadata,
+            query,
+            K,
+            V,
+            context_lens,
+            kv_indices,
+            window_left,
+            output,
+            sink,
+            gate,
+            scales,
+            eps,
+        )
+        metadata.last_launch = {
+            "mode": _PA_HM_MODE_NAMES[code & 3],
+            "q8": False,
+            "h2": False,
+            "cluster": (code >> 8) & 31,
+            "epilogue": gate is not None,
+            "object": "q1_auto" if metadata._locality.table is None else "q1_paired",
+        }
+        if check:
+            _pa_hm_check(metadata, before)
+        return out
     code = _pa_decode_bf16_hm_asm(
         query,
         K,

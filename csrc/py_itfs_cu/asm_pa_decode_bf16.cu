@@ -30,14 +30,17 @@
 #include "aiter_ctypes_error.h"
 #include "aiter_hip_common.h"   // HipDeviceGuard, AiterAsmKernel, p2, p3, get_num_cu_func, ...
 #include "asm_pa_decode_bf16_configs.hpp"
+#include "pa_decode_bf16_locality.h"
 #include "pa_decode_bf16_ps_meta.h"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>   // offsetof (preload kernarg ABI static_asserts)
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <limits>    // std::numeric_limits (tile_q selection)
 #include <map>
 #include <mutex>
@@ -376,11 +379,14 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 //   main / q8 / h2: persistent, split merge fused into the launch; metadata from
 //       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
 //       Entry pa_decode_bf16_hm_asm.
+//   q1_auto / q1_paired: opt-in head-pair routing for full single-token decode.
+//       Entry pa_decode_bf16_hm_local_asm. No change to the ordinary PS ABI.
 //   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
 //
 // SP3 release sources (SHA-256 prefixes) and generator settings for these objects:
 //   main / h2: PS17  (239cad902cea), build_ps17.sh final
 //   q8:        PS37  (8f8b90409fa7), build_ps37.sh release
+//   q1_auto / q1_paired: PS37 (9086c515462e), build_ps37.sh auto-q1 / paired-q1
 //   all SWA:   PS30W (3c75703766b3), build_ps30.sh release
 //
 // Contract:
@@ -1692,6 +1698,293 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     return ps_launch(arch_id, args, shape.workers, shape.split_rows, q_len, kv_heads,
                      ring_slots, q8_slots ? q8_slots : kQ8Slots, pipe, fuse_mode, use_q8,
                      timeout_us, use_h2, h2_slots, cluster, stream);
+}
+
+namespace {
+void check_local_q1(hipStream_t stream)
+{
+    AITER_CHECK(get_gpu_arch() == "gfx1250" && get_num_cu_func() == pa_q1::kWorkers,
+                "local Q1 needs gfx1250 B0+ with 256 CUs");
+    require_gfx1250_asm_or_throw("pa_decode_bf16_hm_local_asm");
+#ifdef AITER_ENABLE_CLUSTER_LAUNCH
+    AITER_CHECK(stream_all_cus(stream), "local Q1 requires an unmasked stream");
+#else
+    AITER_CHECK(false, "local Q1 requires cluster launch support");
+#endif
+}
+} // namespace
+
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
+    pa_decode_bf16_hm_survey,
+    (aiter_tensor_t * cache, aiter_tensor_t* latency, aiter_tensor_t* location, hipStream_t stream),
+    (cache, latency, location, stream))
+{
+    namespace loc = pa_q1;
+    AITER_CHECK(cache && !cache->is_cpu() && cache->dtype() == AITER_DTYPE_fp8 &&
+                    cache->is_contiguous() && cache->dim() == 4 && cache->size(0) > 0 &&
+                    cache->size(0) <= 32768 && cache->size(1) == 2 &&
+                    cache->size(2) == loc::kHeads && cache->size(3) == loc::kBytesPerHead &&
+                    reinterpret_cast<uintptr_t>(cache->data_ptr()) % loc::kBytesPerHead == 0,
+                "local Q1 survey needs aligned FP8 [pages, 2, 4, 16384]");
+    const int device = cache->device_id;
+    HipDeviceGuard guard{device};
+    check_local_q1(stream);
+    hipDeviceProp_t props{};
+    HIP_CALL(hipGetDeviceProperties(&props, device));
+    AITER_CHECK(props.asicRevision >= 1 &&
+                    std::string(props.gcnArchName).find("strict") == std::string::npos,
+                "local Q1 survey requires gfx1250 B0+");
+    char bdf[64]{};
+    HIP_CALL(hipDeviceGetPCIBusId(bdf, sizeof(bdf), device));
+    for(char& c : bdf)
+        c = std::tolower(static_cast<unsigned char>(c));
+    std::string pci = std::string("/sys/bus/pci/devices/") + bdf;
+    std::string compute, memory;
+    std::ifstream(pci + "/current_compute_partition") >> compute;
+    std::ifstream(pci + "/current_memory_partition") >> memory;
+    AITER_CHECK(
+        compute == "SPX" && memory == "NPS1", "local Q1 requires confirmed SPX/NPS1 on ", bdf);
+    const unsigned pages  = cache->size(0);
+    const unsigned shards = std::clamp(pages / 256, 1u, 32u);
+    check_dev_i32(latency, "latency", device, pages * loc::kSamples);
+    check_dev_i32(location, "location", device, shards * loc::kSamples);
+    for(int plane = 0; plane < loc::kPlanes; ++plane)
+        for(int line = 0; line < loc::kLines; ++line)
+        {
+            hipLaunchKernelGGL(loc::sample_pages,
+                               dim3(shards * loc::kReaders),
+                               dim3(32),
+                               0,
+                               stream,
+                               static_cast<const uint8_t*>(cache->data_ptr()),
+                               pages,
+                               plane,
+                               line,
+                               static_cast<unsigned*>(latency->data_ptr()),
+                               static_cast<unsigned*>(location->data_ptr()));
+            HIP_CALL(hipGetLastError());
+        }
+}
+
+// Two launches for all layers sharing one block table, once per decode step.
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
+    pa_decode_bf16_hm_local_records,
+    (aiter_tensor_t * base,
+     aiter_tensor_t* indices,
+     aiter_tensor_t* colors,
+     aiter_tensor_t* scores,
+     aiter_tensor_t* records,
+     aiter_tensor_t* table,
+     aiter_tensor_t* selected,
+     int64_t max_batch,
+     int64_t policy,
+     hipStream_t stream),
+    (base, indices, colors, scores, records, table, selected, max_batch, policy, stream))
+{
+    namespace loc         = pa_q1;
+    constexpr int workers = loc::kWorkers;
+    AITER_CHECK(base && !base->is_cpu() && max_batch >= 1 &&
+                    max_batch <= pa_decode_bf16_ps_meta::kMaxBatch && policy >= loc::Fixed &&
+                    policy <= loc::Auto,
+                "local Q1: invalid metadata, batch or policy");
+    const int device = base->device_id;
+    HipDeviceGuard guard{device};
+    const auto layout = meta_layout(max_batch, workers);
+    check_dev_i32(base, "base", device, layout.total);
+    check_dev_i32(indices, "indices", device, 1);
+    check_dev_i32(colors, "colors", device, 1);
+    AITER_CHECK(base->numel() == layout.total && colors->dim() == 2 && colors->size(0) <= 65535 &&
+                    colors->size(1) <= INT32_MAX && indices->numel() <= INT32_MAX,
+                "local Q1: expected GPU metadata for 256 workers and colors [layers, pages]");
+    const int64_t layers = colors->size(0);
+    check_dev_i32(scores, "scores", device, layers * workers * 4);
+    check_dev_i32(records, "paired records", device, layers * workers * 2 * kRecordDwords);
+    check_dev_i32(selected, "selected", device, layers);
+    if(policy != loc::Auto)
+        check_dev_i32(table, "paired table", device, 4 * max_batch);
+    int* data   = static_cast<int*>(base->data_ptr());
+    auto* votes = static_cast<int4*>(scores->data_ptr());
+    hipLaunchKernelGGL(loc::score_pages,
+                       dim3(workers, layers),
+                       dim3(loc::kScoreThreads),
+                       0,
+                       stream,
+                       data + layout.work_indptr,
+                       reinterpret_cast<int4*>(data + layout.work_info),
+                       static_cast<const int*>(indices->data_ptr()),
+                       indices->numel(),
+                       static_cast<const int*>(colors->data_ptr()),
+                       colors->size(1),
+                       votes);
+    HIP_CALL(hipGetLastError());
+    hipLaunchKernelGGL(loc::emit_pairs,
+                       dim3(1, layers),
+                       dim3(workers),
+                       0,
+                       stream,
+                       votes,
+                       reinterpret_cast<int4*>(data + layout.records),
+                       reinterpret_cast<int4*>(data + layout.request_table),
+                       data + layout.info,
+                       max_batch,
+                       static_cast<int4*>(records->data_ptr()),
+                       table ? static_cast<int4*>(table->data_ptr()) : nullptr,
+                       static_cast<int*>(selected->data_ptr()),
+                       policy);
+    HIP_CALL(hipGetLastError());
+}
+
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_asm,
+                               (aiter_tensor_t * Q,
+                                aiter_tensor_t* K,
+                                aiter_tensor_t* V,
+                                aiter_tensor_t* context_lens,
+                                aiter_tensor_t* kv_indptr,
+                                aiter_tensor_t* kv_indices,
+                                aiter_tensor_t* work_indptr,
+                                aiter_tensor_t* work_info,
+                                aiter_tensor_t* split_o,
+                                aiter_tensor_t* split_lse,
+                                aiter_tensor_t* reduce_indptr,
+                                aiter_tensor_t* reduce_partial_map,
+                                aiter_tensor_t* request_table,
+                                aiter_tensor_t* counters,
+                                aiter_tensor_t* records,
+                                aiter_tensor_t* out,
+                                aiter_tensor_t* sinks,
+                                aiter_tensor_t* status,
+                                aiter_tensor_t* gate,
+                                int64_t ring_slots,
+                                int64_t fuse_mode,
+                                int64_t timeout_us,
+                                int automatic,
+                                float softmax_scale,
+                                float q_scale,
+                                float k_scale,
+                                float v_scale,
+                                float eps,
+                                hipStream_t stream),
+                               (Q,
+                                K,
+                                V,
+                                context_lens,
+                                kv_indptr,
+                                kv_indices,
+                                work_indptr,
+                                work_info,
+                                split_o,
+                                split_lse,
+                                reduce_indptr,
+                                reduce_partial_map,
+                                request_table,
+                                counters,
+                                records,
+                                out,
+                                sinks,
+                                status,
+                                gate,
+                                ring_slots,
+                                fuse_mode,
+                                timeout_us,
+                                automatic,
+                                softmax_scale,
+                                q_scale,
+                                k_scale,
+                                v_scale,
+                                eps,
+                                stream))
+{
+    constexpr const char* fn = "pa_decode_bf16_hm_local_asm";
+    constexpr int workers = pa_q1::kWorkers, heads = pa_q1::kHeads;
+    AITER_CHECK(Q && out && ring_slots >= 3 && ring_slots <= 6 && timeout_us > 0 &&
+                    timeout_us <= 40000000 && (fuse_mode == 0 || fuse_mode == 1) &&
+                    std::isfinite(eps) && eps >= 0,
+                fn,
+                ": invalid Q1 launch configuration");
+    const int device = Q->device_id;
+    HipDeviceGuard guard{device};
+    check_local_q1(stream);
+    const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
+    const PsShape shape   = ps_check(fn,
+                                   Q,
+                                   context_lens,
+                                   kv_indptr,
+                                   kv_indices,
+                                   work_indptr,
+                                   work_info,
+                                   split_o,
+                                   split_lse,
+                                   reduce_indptr,
+                                   reduce_partial_map,
+                                   request_table,
+                                   counters,
+                                   out,
+                                   sinks,
+                                   status,
+                                   1,
+                                   heads,
+                                   -1,
+                                   ring_slots,
+                                   0,
+                                   fuse_mode,
+                                   0,
+                                   timeout_us,
+                                   0,
+                                   0,
+                                   kPsMaxCluster,
+                                   scales);
+    check_hm_kv(fn, K, V, heads, device);
+    check_dev_i32(records, "paired records", device, 2 * workers * kRecordDwords);
+    AITER_CHECK(shape.workers == workers &&
+                    (reinterpret_cast<uintptr_t>(records->data_ptr()) & 63) == 0,
+                fn,
+                ": expected 256 workers and aligned paired records");
+    HmPsKernelArgs args{};
+    ps_fill_args(args,
+                 Q,
+                 context_lens,
+                 kv_indptr,
+                 kv_indices,
+                 work_indptr,
+                 work_info,
+                 split_o,
+                 split_lse,
+                 reduce_indptr,
+                 reduce_partial_map,
+                 request_table,
+                 counters,
+                 out,
+                 sinks,
+                 status,
+                 1,
+                 heads,
+                 -1,
+                 scales);
+    auto& a             = args.base;
+    a.key               = K->data_ptr();
+    a.value             = V->data_ptr();
+    a.chunk_stride      = kKvChunkStride;
+    a.page_stride_bytes = 2 * heads * kKvHeadBytes;
+    a.partial_o         = static_cast<float*>(records->data_ptr());
+    a.ring_slots        = automatic ? ring_slots : 6;
+    a.log2_splits       = automatic ? workers : 0; // 0x74 bounds the auto reader's logical grid.
+    args.mode           = fuse_mode;
+    args.timeout        = timeout_us * 100;
+    args.gate_stride    = gate_stride_bytes(fn, gate, Q->size(0), heads * kGqa, device);
+    args.gate           = gate ? gate->data_ptr() : nullptr;
+    args.eps            = eps;
+    // Auto has two independent wave32 rings per TG, or one shared stock ring.
+    const int threads = automatic ? 64 : 32;
+    const int grid    = automatic ? workers : 2 * workers;
+    const size_t lds  = 6 * kPsH2SlotBytes * (automatic ? 2 : 1);
+    auto* kernel      = load_hm_kernel("gfx1250", automatic ? "q1_auto" : "q1_paired");
+    AITER_CHECK(resident_workgroups(kernel, threads, lds) >= grid, fn, ": insufficient residency");
+    size_t size = sizeof(args);
+    AiterAsmKernelArgs launch{&args, &size, grid, 1, 1, threads, 1, 1, stream};
+    launch.cluster_x = kPsMaxCluster;
+    launch.smem      = lds;
+    kernel->launch_kernel(launch);
+    return int(fuse_mode) | (kPsMaxCluster << 8);
 }
 
 // ---------------------------------------------------------------------------------------

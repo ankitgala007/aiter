@@ -79,6 +79,8 @@ use decode-weighted long-context lengths (Hkv 4, q_len 8) on the persistent kern
 (the metadata kernel timed separately), SWA shapes on the sliding-window kernels; "+gate" rows add the
 fused epilogue, "+torch" / "+compile" rows the epilogue as separate eager / torch.compile'd PyTorch ops
 in the same graph. Use full_c36_b48,swa_c36_b48 for 36 active requests in a 48-slot graph.
+--layout head_major --locality: opt-in single-token locality checks and paired C36/B48
+graph replay (16 full layers + gate, one GPU update, no setup in the timed interval).
 """
 
 import argparse
@@ -3099,6 +3101,260 @@ def fill_fp8(t, gen, data):
         u[c:e] = x.to(FP8).view(torch.uint8)
 
 
+def _local_pool(pages):
+    alignment = 2 << 20
+    size = pages * 2 * 4 * HEAD_BYTES
+    storage = torch.empty(size + alignment, dtype=torch.uint8, device="cuda")
+    return (
+        storage.narrow(0, -storage.data_ptr() % alignment, size)
+        .view(FP8)
+        .view(pages, 2, 4, HEAD_BYTES)
+    )
+
+
+def check_local_q1():
+    """Same split rows, opposite routes; force transitions on a single captured graph."""
+    inp = Inputs([1280] * 4, 1, 4, seed=37, model=True)
+    pools = [_local_pool(1024) for _ in range(2)]
+    for pool in pools:
+        pool[: len(inp.kv)].copy_(inp.kv)
+    homes = aiter.PaDecodeBf16PageHomes(pools)
+    for pool in pools:
+        assert torch.equal(
+            pool[: len(inp.kv)].view(torch.uint8), inp.kv.view(torch.uint8)
+        )
+    free = torch.randperm(1024, dtype=torch.int32)
+    key = 3 * homes.colors[0] + homes.colors[1]
+    assert torch.equal(
+        homes.order_free_pages(free), free[key[free.long()].argsort(stable=True)]
+    )
+    with pytest.raises(ValueError, match="unique"):
+        homes.order_free_pages(free[:1].expand(2))
+
+    # Control the votes independently of measured page placement. The second
+    # layer has no verified pages; the first has 76/80 matching chunks.
+    homes.colors[0].fill_(1)
+    homes.colors[0, inp.kv_indices[0].long()] = 2
+    homes.colors[1].fill_(2)
+    idx = inp.kv_indices
+    ref, bound = reference(inp, -1, scales=MODEL_SCALES)
+    base = gpu_meta(inp.lengths, 1, 4, fixed=True, max_batch=4)
+    expected = hm_persistent(inp, -1, base, scales=MODEL_SCALES)
+    assert within(expected, ref, bound)[0]
+    for policy in ("fixed", "local"):
+        m = homes.metadata(idx, 4, policy=policy)
+        aiter.update_pa_decode_bf16_metadata_(m, inp.kv_lens)
+        out = hm_attn(
+            inp.q, pools[0], inp.kv_lens, idx, q_len=1, metadata=m, scales=MODEL_SCALES
+        )
+        assert torch.equal(bits(out), bits(expected))
+        route = m._locality
+        assert route.scores[0, :, :3].sum(0).tolist() == [76, 76, 80]
+        pair = route.records[0].view(-1, 2, 64, 16)
+        first = pair[:, 0, :, 6].flatten()
+        assert torch.equal(pair[:, 1, :, 6].flatten(), first ^ 1)
+        assert torch.equal(
+            first, (route.scores[0, :, 0] > 0).int() * (policy == "local")
+        )
+        assert (
+            not route.records[..., 13].any()
+            and not m.status.any()
+            and not m.counters.any()
+        )
+
+    table = torch.full((4, 6), -1, dtype=torch.int32)
+    table[:, :5].copy_(idx.view(4, 5))
+    lens = inp.kv_lens.clone()
+    limit = torch.tensor([4], dtype=torch.int32)
+    m = homes.metadata(table, 4, row_stride=6)
+    stock = aiter.get_pa_decode_bf16_metadata(None, 1, 4, max_batch=4, row_stride=6)
+    out = torch.empty((2, 4, 32, DIM), dtype=torch.bfloat16)
+    gate = make_gate(4, 4, 313)
+
+    def step(_):
+        aiter.update_pa_decode_bf16_metadata_(m, lens, limit)
+        for i, pool in enumerate(pools):
+            hm_attn(
+                inp.q, pool, lens, table, q_len=1, metadata=m, out=out[i], gate=gate
+            )
+
+    graph = capture(step, 1, 1)
+    for case in (
+        "exact95",
+        "below95",
+        "small",
+        "bad",
+        "empty",
+        "high",
+        "tail",
+        "recovered",
+    ):
+        limit.fill_({"small": 3, "empty": 0}.get(case, 4))
+        lens[-1] = {"below95": 1216, "tail": 257}.get(case, 1280)
+        table[0, 0] = {"bad": -1, "high": len(pools[0])}.get(case, idx[0])
+        out.fill_(float("nan"))
+        graph.replay()
+        info = aiter.pa_decode_bf16_metadata_info(m)
+        assert (
+            not m._locality.records[..., 13].any()
+            and not m.status.any()
+            and not m.counters.any()
+        )
+        if case in ("bad", "high"):
+            assert info["status"] == 7 and out.isnan().all()
+            continue
+        assert info["status"] == 0
+        assert info["paired_layers"] == [int(case in ("exact95", "recovered")), 0]
+        aiter.update_pa_decode_bf16_metadata_(stock, lens, limit)
+        for i, pool in enumerate(pools):
+            ref_out = torch.full_like(out[i], float("nan"))
+            hm_attn(
+                inp.q,
+                pool,
+                lens,
+                table,
+                q_len=1,
+                metadata=stock,
+                out=ref_out,
+                gate=gate,
+            )
+            assert torch.equal(bits(out[i]), bits(ref_out)), (case, i)
+        assert not stock.status.any() and not stock.counters.any()
+    with pytest.raises(ValueError, match="surveyed cache"):
+        hm_attn(inp.q, inp.kv, lens, table, q_len=1, metadata=m)
+    with pytest.raises(ValueError, match="bound page table"):
+        hm_attn(inp.q, pools[0], lens, table.clone(), q_len=1, metadata=m)
+    print(
+        "PASS local Q1: fixed/local, FP64, graph threshold, padding, bad page and recovery"
+    )
+
+
+def perf_local_q1(rounds):
+    """Two comparisons: same-object fixed vs local, and ordinary vs automatic dispatch."""
+    if rounds < 5:
+        raise ValueError("local Q1 requires at least five paired rounds")
+    layers, batch = 16, 48
+    sizes = model_contexts(36) + [0] * 12
+    lens = torch.tensor(sizes, dtype=torch.int32)
+    pages = sum(ceil_div(n, P256) for n in sizes)
+    payload = sum(sizes) * 2 * 4 * DIM
+    pools = [_local_pool(ceil_div(pages, 16) * 16) for _ in range(layers)]
+    homes = aiter.PaDecodeBf16PageHomes(pools)
+    gen = torch.Generator(device="cuda").manual_seed(5700)
+    source = aiter.pa_decode_bf16_kv_cache(pages, 4, "cuda")
+    fill_fp8(source, gen, "model")
+    q = torch.empty((layers, batch, 32, DIM), dtype=FP8)
+    fill_fp8(q, gen, "model")
+    gate = make_gate(layers * batch, 4, 5700).view(layers, batch, -1)
+    idx = torch.arange(pages, dtype=torch.int32)
+    arms = {
+        k: aiter.get_pa_decode_bf16_metadata(
+            None,
+            1,
+            4,
+            max_batch=batch,
+            counters=torch.zeros(16 * batch, dtype=torch.int32),
+        )
+        for k in ("stock", "stock2")
+    }
+    for k in ("fixed", "fixed2", "local", "auto"):
+        arms[k] = homes.metadata(idx, batch, policy="fixed" if k == "fixed2" else k)
+    out = {k: torch.empty_like(q, dtype=torch.bfloat16) for k in arms}
+
+    def step(k):
+        m = arms[k]
+        aiter.update_pa_decode_bf16_metadata_(m, lens)
+        for i, pool in enumerate(pools):
+            hm_attn(
+                q[i],
+                pool,
+                lens,
+                idx,
+                q_len=1,
+                metadata=m,
+                out=out[k][i],
+                gate=gate[i],
+                scales=MODEL_SCALES,
+            )
+
+    def check():
+        for k, m in arms.items():
+            assert (
+                not m.status.any() and not m.counters.any() and not m.info[0].item()
+            ), {
+                "round": i,
+                "layout": layout,
+                "arm": k,
+                "launch": aiter.pa_decode_bf16_status(m),
+                "metadata": aiter.pa_decode_bf16_metadata_info(m),
+                "nonzero_counter_words": m.counters.count_nonzero().item(),
+                "bf16_mismatches": (bits(out[k]) != bits(out["stock"])).sum().item(),
+            }
+            assert torch.equal(bits(out[k]), bits(out["stock"])), k
+            assert out[k][:, :36].isfinite().all() and out[k][:, 36:].isnan().all()
+            if m._locality is not None:
+                assert not m._locality.records[..., 13].any()
+
+    def place(ids):
+        idx.copy_(ids)
+        dst = ids.long()
+        for pool in pools:
+            pool.view(torch.uint8).index_copy_(0, dst, source.view(torch.uint8))
+
+    place(idx)
+    graphs = {k: capture(lambda _, k=k: step(k), 1, 1) for k in arms}
+    results = {"grouped": [], "mixed": []}
+    for i in range(rounds):
+        fill_fp8(q, gen, "model")
+        free = torch.randperm(pages, dtype=torch.int32, generator=gen)
+        for layout in (list(results) if i % 2 == 0 else reversed(results)):
+            place(homes.order_free_pages(free) if layout == "grouped" else free)
+            for k, graph in graphs.items():
+                out[k].fill_(float("nan"))
+                graph.replay()
+            check()
+            # Mirror the replay order within each sample, discarding the first
+            # pass. Short bursts otherwise measure changes in clock state.
+            samples = []
+            for j in range(4):
+                order = list(arms)
+                random.Random(100 * i + j).shuffle(order)
+                first = {k: gpu_time(graphs[k], layers) for k in order}
+                both = {
+                    k: (first[k] + gpu_time(graphs[k], layers)) / 2
+                    for k in reversed(order)
+                }
+                if j:
+                    samples.append(both)
+            us = {k: statistics.median(s[k] for s in samples) for k in arms}
+            check()
+            route = arms["auto"]._locality
+            selected = int(route.selected.sum())
+            votes, known, total, _ = route.scores.long().unbind(-1)
+            hit = ((known + votes.abs()) // 2).sum(1)
+            assert torch.equal(route.selected.bool(), 20 * hit >= 19 * total.sum(1))
+            predicted = hit.sum().item() / total.sum().item()
+            print(
+                f"local Q1 {layout} round {i} paired_layers={selected}/{layers} "
+                f"estimated local={predicted:.2%} us/layer={us}"
+            )
+            results[layout].append(us)
+    for layout, times in results.items():
+        for old, new in (("fixed", "local"), ("stock", "auto")):
+            ref = [(t[old] + t[old + "2"]) / 2 for t in times]
+            trial = [t[new] for t in times]
+            aa = statistics.median(abs(t[old] / t[old + "2"] - 1) for t in times)
+            gain = statistics.median(a / b - 1 for a, b in zip(ref, trial))
+            saved = statistics.median(1 - b / a for a, b in zip(ref, trial))
+            wins = sum(b < a for a, b in zip(ref, trial))
+            a, b = statistics.median(ref), statistics.median(trial)
+            print(
+                f"{layout} {old}->{new}: {a:.3f}->{b:.3f} us/layer, "
+                f"{payload/a/1e6:.3f}->{payload/b/1e6:.3f} logical TB/s, "
+                f"BW {gain:+.2%} latency saved {saved:+.2%} A/A {aa:.2%} wins {wins}/{rounds}"
+            )
+
+
 def perf(name, rounds=5, data="randn", gate_modes=("none", "gate", "torch")):
     """Random caches with randomly placed pages; only the pages holding window chunks exist for
     SWA shapes (the page-table entries before the window point at a spare page no launch reads).
@@ -3242,6 +3498,14 @@ def run_head_major(args):
     has_gpu_metadata = is_gfx1250_family(current_gfx)
     has_kernels = has_pa_kernels(current_gfx)
     cus = torch.cuda.get_device_properties(0).multi_processor_count
+    if args.locality:
+        if not has_kernels or cus != 256:
+            raise RuntimeError("local Q1 tests require gfx1250 B0+ with 256 CUs")
+        if not args.skip_check:
+            check_local_q1()
+        if not args.skip_perf:
+            perf_local_q1(args.rounds)
+        return 0
     results = []
     if not args.skip_check:
         # no gfx1250 kernel: layout, writers, host metadata, the SWA kernel rule, refusals
@@ -3537,6 +3801,11 @@ def parse_args(argv=None):
         head_major objects are installed).""",
     )
     head_major = parser.add_argument_group("--layout head_major")
+    head_major.add_argument(
+        "--locality",
+        action="store_true",
+        help="run the local Q1 checks and 16-layer C36/B48 A/B",
+    )
     head_major.add_argument("--skip-perf", action="store_true")
     head_major.add_argument("--skip-check", action="store_true")
     head_major.add_argument(
@@ -3550,13 +3819,28 @@ def parse_args(argv=None):
     head_major.add_argument("--perf-epilogue", default="none,gate,torch,compile")
     head_major.add_argument("--rounds", type=int, default=5)
     head_major.add_argument("--random-metadata", type=int, default=300)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.locality and (
+        args.layout != "head_major" or (args.skip_check and args.skip_perf)
+    ):
+        parser.error("--locality needs --layout head_major and checks or perf enabled")
+    return args
 
 
 def test_head_major():
     args = parse_args(["--layout", "head_major", "--skip-perf"])
     with torch.device("cuda"):
         assert run_head_major(args) == 0, "head_major checks failed"
+
+
+def test_head_major_locality():
+    if (
+        not has_pa_kernels(get_gfx_runtime())
+        or torch.cuda.get_device_properties(0).multi_processor_count != 256
+    ):
+        pytest.skip("local Q1 requires gfx1250 B0+ with 256 CUs")
+    with torch.device("cuda"):
+        check_local_q1()
 
 
 if __name__ == "__main__":
