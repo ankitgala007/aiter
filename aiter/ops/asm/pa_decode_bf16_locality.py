@@ -165,7 +165,7 @@ class PaDecodeBf16PageHomes:
         homes = aiter.PaDecodeBf16PageHomes([kv0, kv1])
         free_ids = homes.order_free_pages(free_ids)
         # The allocator populates page_table from free_ids before the KV writer.
-        m = homes.metadata(page_table, max_batch=B, row_stride=page_table.size(1))
+        m = homes.metadata(page_table, max_batch=B)
         aiter.update_pa_decode_bf16_metadata_(m, lens)
         for q, kv in zip(queries, (kv0, kv1)):
             out = aiter.pa_decode_bf16(q, kv[:, 0], kv[:, 1], page_table, lens,
@@ -260,10 +260,15 @@ class PaDecodeBf16PageHomes:
         kv_indices: torch.Tensor,
         max_batch: int,
         *,
-        row_stride: int = 0,
+        row_stride: int | None = None,
         policy: str = "auto",
     ) -> "PaDecodeBf16Metadata":
         """Bind a page table to an empty GPU schedule before capture.
+
+        A contiguous 2-D table has one row per request. Its width in pages
+        determines row_stride; an explicit value must match. A 1-D table is
+        packed by default (row_stride=0). Pass a positive row_stride for a
+        flattened fixed-width table.
 
         Auto selects head pairs per layer with >=4 scheduled requests and
         >=95% matching 64-token chunks (unknowns count as misses), otherwise
@@ -282,6 +287,18 @@ class PaDecodeBf16PageHomes:
             raise ValueError(f"local Q1: unknown routing policy {policy!r}")
         if not 1 <= max_batch <= pa._PA_HM_GPU_MAX:
             raise ValueError(f"local Q1: max_batch must be in [1, {pa._PA_HM_GPU_MAX}]")
+        if kv_indices.ndim == 2:
+            width = kv_indices.size(1)
+            if row_stride is not None and row_stride != width:
+                raise ValueError(
+                    f"local Q1: row_stride {row_stride} must match the 2-D page table width {width}"
+                )
+            row_stride = width
+        elif kv_indices.ndim == 1:
+            if row_stride is None:
+                row_stride = 0
+        else:
+            raise ValueError("local Q1: expected a 1-D or 2-D page table")
         meta = pa.get_pa_decode_bf16_metadata(
             None,
             1,
@@ -313,7 +330,8 @@ class _PaHmLocality:
     ):
         self.homes = homes
         self.indices = indices
-        self.identity = (indices.data_ptr(), indices.numel())
+        self.identity = (indices.data_ptr(), indices.shape)
+        self.row_stride = meta.row_stride
         self.cluster = meta.cluster
         self.policy = _POLICIES[policy]
         self.is_auto = policy == "auto"
@@ -337,7 +355,8 @@ class _PaHmLocality:
             or idx.dtype != torch.int32
             or not idx.is_contiguous()
             or not 0 < idx.numel() < 2**31
-            or (idx.data_ptr(), idx.numel()) != self.identity
+            or (idx.data_ptr(), idx.shape) != self.identity
+            or meta.row_stride != self.row_stride
             or torch.cuda.current_device() != self.homes.device.index
             or self.homes.colors.shape != (len(self.homes.caches), self.homes.pages)
         ):
@@ -397,7 +416,7 @@ class _PaHmLocality:
             or self.homes.caches[layer].data_ptr() != key.data_ptr()
             or key.device != self.homes.device
             or window_left != -1
-            or (indices.data_ptr(), indices.numel()) != self.identity
+            or (indices.data_ptr(), indices.shape) != self.identity
             or lens.data_ptr() != self.lens_ptr
             or lens.numel() != meta.batch
         ):

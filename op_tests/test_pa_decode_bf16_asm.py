@@ -30,6 +30,8 @@ the head_major checks that need no PA kernel: layout, writers, host metadata, th
 the argument refusals; on any gfx1250 (also A0) the GPU metadata tables too.
 The pytest node test_head_major runs the same checks as --layout head_major --skip-perf.
 These include the CPU page classifier and, on eligible B0+ devices, local Q1 correctness.
+On a lane provisioned for local Q1, set AITER_TEST_REQUIRE_LOCAL_Q1=1 so a failed
+capability probe fails both head-major test entry points instead of skipping Q1.
 head_major Checks
   * layout: the K / V byte offsets of a head block are permutations of its 16384 bytes and follow
     the documented formulas; writer round trip (bf16 with scale and clamp to the fp8 max, fp8 input, slot
@@ -3105,6 +3107,7 @@ def fill_fp8(t, gen, data):
 LOCAL_KV_HEADS = 4
 LOCAL_Q_HEADS = LOCAL_KV_HEADS * GQA
 LOCAL_POOL_PAGES = 1025  # A partial final row in the sharded survey.
+LOCAL_POLICIES = ("fixed", "local", "auto")
 
 
 def test_local_q1_page_colors():
@@ -3143,6 +3146,25 @@ def _local_pool(pages):
     )
 
 
+def _survey_local_q1(pools):
+    """Check the actual HIP samples without assuming a particular physical placement."""
+    from aiter.ops.asm import pa_decode_bf16_locality as locality
+
+    with patch.object(
+        locality, "_pa_hm_survey", wraps=locality._pa_hm_survey
+    ) as survey:
+        homes = aiter.PaDecodeBf16PageHomes(pools)
+    assert survey.call_count == len(pools)
+    for call, pool, colors in zip(survey.call_args_list, pools, homes.colors):
+        cache, latency, xcc = call.args
+        assert cache.data_ptr() == pool.data_ptr() and len(cache) == len(pool)
+        samples = latency.flatten(0, 1)
+        assert (samples[: len(pool)] > 0).all(), "missing HIP page timing"
+        assert not samples[len(pool) :].any(), "survey wrote into shard padding"
+        assert torch.equal(colors, locality._classify_pages(latency, xcc, len(pool)))
+    return homes
+
+
 def _check_local_q1_policies(inp, homes):
     """Compare both merge modes, including the paired and four-head auto paths."""
     idx = inp.kv_indices
@@ -3163,7 +3185,7 @@ def _check_local_q1_policies(inp, homes):
     assert not torch.equal(
         bits(expected[1]), bits(hm_persistent(inp, -1, base, scales=scales))
     )
-    for policy in ("fixed", "local", "auto"):
+    for policy in LOCAL_POLICIES:
         m = homes.metadata(idx, batch, policy=policy)
         aiter.update_pa_decode_bf16_metadata_(m, inp.kv_lens)
         info = aiter.pa_decode_bf16_metadata_info(m)
@@ -3206,7 +3228,41 @@ def _check_local_q1_policies(inp, homes):
                     assert not meta.status.any() and not meta.counters.any(), case
 
 
-def _check_local_q1_graph(inp, homes):
+def _check_local_q1_tables(inp, homes):
+    """Every ID is legal: reading a padding column gives status 0 but wrong KV."""
+    batch = len(inp.lengths)
+    pool = homes.caches[0]
+    rows = inp.kv_indices.view(batch, -1)[:, :2].contiguous()
+    packed = rows[:, 0].contiguous()
+    lens = torch.full_like(inp.kv_lens, P256)
+    stock = gpu_meta([P256] * batch, 1, LOCAL_KV_HEADS, fixed=True, max_batch=batch)
+    ref = hm_attn(inp.q, pool, lens, packed, q_len=1, metadata=stock)
+    assert ref.isfinite().all()
+    for table, options in (
+        (rows, {}),
+        (rows, {"row_stride": 2}),
+        (rows.flatten(), {"row_stride": 2}),
+        (packed, {}),
+    ):
+        m = homes.metadata(table, batch, **options)
+        aiter.update_pa_decode_bf16_metadata_(m, lens)
+        out = hm_attn(inp.q, pool, lens, table, q_len=1, metadata=m)
+        assert aiter.pa_decode_bf16_metadata_info(m)["status"] == 0
+        assert torch.equal(bits(out), bits(ref)), (table.shape, options)
+    for stride in (0, 1, 3):
+        with pytest.raises(ValueError, match="row_stride .*must match"):
+            homes.metadata(rows, batch, row_stride=stride)
+    for bad in (rows[0, 0], rows.unsqueeze(0)):
+        with pytest.raises(ValueError, match="1-D or 2-D"):
+            homes.metadata(bad, batch)
+    m = homes.metadata(rows, batch)
+    with pytest.raises(ValueError, match="original int32 device page table"):
+        aiter.update_pa_decode_bf16_metadata_(
+            dataclasses.replace(m, row_stride=0), lens
+        )
+
+
+def _check_local_q1_graph(inp, homes, policy):
     """Vary scheduled requests independently of locality on a single captured graph."""
     idx = inp.kv_indices
     pools = homes.caches
@@ -3216,7 +3272,7 @@ def _check_local_q1_graph(inp, homes):
     table[:, :-1].copy_(idx.view(batch, -1))
     lens = inp.kv_lens.clone()
     limit = torch.tensor([batch], dtype=torch.int32)
-    m = homes.metadata(table, batch, row_stride=stride)
+    m = homes.metadata(table, batch, policy=policy)
     stock = aiter.get_pa_decode_bf16_metadata(
         None, 1, LOCAL_KV_HEADS, max_batch=batch, row_stride=stride
     )
@@ -3252,7 +3308,8 @@ def _check_local_q1_graph(inp, homes):
         limit.fill_(active)
         lens[-1] = last_len
         table[0, 0] = {"bad": -1, "high": len(pools[0])}.get(case, idx[0])
-        out.fill_(float("nan"))
+        invalid = case in ("bad", "high")
+        out.fill_(-123 if invalid else float("nan"))
         graph.replay()
         info = aiter.pa_decode_bf16_metadata_info(m)
         assert (
@@ -3260,10 +3317,12 @@ def _check_local_q1_graph(inp, homes):
             and not m.status.any()
             and not m.counters.any()
         )
-        assert info["paired_layers"] == [paired, 0], case
-        if case in ("bad", "high"):
-            assert info["status"] == 7 and out.isnan().all()
+        if invalid:
+            assert info["status"] == 7 and (out == -123).all(), (policy, case)
+            assert info["paired_layers"] == [0, 0], (policy, case)
             continue
+        expected = [paired, 0] if policy == "auto" else [1, 1]
+        assert info["paired_layers"] == expected, (policy, case)
         assert info["status"] == (6 if case == "dropped" else 0), case
         assert m._locality.scores[0, :, :3].sum(0).tolist() == scores, case
         written = active - info["dropped"]
@@ -3304,6 +3363,8 @@ def _check_local_q1_bindings(inp, homes):
         hm_attn(inp.q, inp.kv, lens, table, q_len=1, metadata=m)
     with pytest.raises(ValueError, match="bound page table"):
         hm_attn(inp.q, pool, lens, table.clone(), q_len=1, metadata=m)
+    with pytest.raises(ValueError, match="bound page table"):
+        hm_attn(inp.q, pool, lens, table.view(batch, -1), q_len=1, metadata=m)
     with pytest.raises(ValueError, match="updated lengths"):
         hm_attn(inp.q, pool, lens.clone(), table, q_len=1, metadata=m)
     with pytest.raises(ValueError, match="local Q1"):
@@ -3334,12 +3395,14 @@ def _check_local_q1_bindings(inp, homes):
 
     # Even if every ID is valid, the last scheduled page must be in the table.
     short = table[:-1]
-    m = homes.metadata(short, batch)
-    aiter.update_pa_decode_bf16_metadata_(m, lens)
-    assert aiter.pa_decode_bf16_metadata_info(m)["status"] == 7
-    out = torch.full_like(inp.q, float("nan"), dtype=torch.bfloat16)
-    hm_attn(inp.q, pool, lens, short, q_len=1, metadata=m, out=out)
-    assert out.isnan().all() and not m.counters.any() and not m.status.any()
+    for policy in LOCAL_POLICIES:
+        m = homes.metadata(short, batch, policy=policy)
+        aiter.update_pa_decode_bf16_metadata_(m, lens)
+        assert aiter.pa_decode_bf16_metadata_info(m)["status"] == 7, policy
+        out = torch.full_like(inp.q, -123, dtype=torch.bfloat16)
+        hm_attn(inp.q, pool, lens, short, q_len=1, metadata=m, out=out)
+        assert (out == -123).all() and not m.status.any(), policy
+        assert not m.counters.any() and not m._locality.records[..., 13].any(), policy
 
 
 def check_local_q1():
@@ -3348,7 +3411,7 @@ def check_local_q1():
     pools = [_local_pool(LOCAL_POOL_PAGES) for _ in range(2)]
     for pool in pools:
         pool[: len(inp.kv)].copy_(inp.kv)
-    homes = aiter.PaDecodeBf16PageHomes(pools)
+    homes = _survey_local_q1(pools)
     stream, destroy = cu_masked_stream(2)
     try:
         with torch.cuda.stream(stream):
@@ -3383,12 +3446,14 @@ def check_local_q1():
     homes.colors[0].fill_(1)
     homes.colors[0, inp.kv_indices[0].long()] = 2
     homes.colors[1].fill_(2)
+    _check_local_q1_tables(inp, homes)
     _check_local_q1_policies(inp, homes)
-    _check_local_q1_graph(inp, homes)
+    for policy in LOCAL_POLICIES:
+        _check_local_q1_graph(inp, homes, policy)
     _check_local_q1_bindings(inp, homes)
     print(
-        "PASS local Q1: fixed/local/auto, FP64, sinks, wait/last, 3/4 requests, "
-        "95% threshold, padding, drop, bad page and graph recovery"
+        "PASS local Q1: HIP survey, packed and padded tables, fixed/local/auto, "
+        "FP64, sinks, wait/last, 3/4 requests, 95% threshold, drop, status 7 and graph recovery"
     )
 
 
@@ -3440,23 +3505,30 @@ def perf_local_q1(rounds):
                 scales=MODEL_SCALES,
             )
 
-    def check():
+    def check(phase):
         for k, m in arms.items():
+            tickets = m._locality.records[..., 13] if m._locality is not None else None
             assert (
-                not m.status.any() and not m.counters.any() and not m.info[0].item()
+                not m.status.any()
+                and not m.counters.any()
+                and not m.info[0].item()
+                and (tickets is None or not tickets.any())
             ), {
                 "round": i,
+                "phase": phase,
                 "layout": layout,
                 "arm": k,
+                "timeout_us": m.timeout_us,
                 "launch": aiter.pa_decode_bf16_status(m),
                 "metadata": aiter.pa_decode_bf16_metadata_info(m),
                 "nonzero_counter_words": m.counters.count_nonzero().item(),
+                "nonzero_tickets": (
+                    0 if tickets is None else tickets.count_nonzero().item()
+                ),
                 "bf16_mismatches": (bits(out[k]) != bits(out["stock"])).sum().item(),
             }
             assert torch.equal(bits(out[k]), bits(out["stock"])), k
             assert out[k][:, :36].isfinite().all() and out[k][:, 36:].isnan().all()
-            if m._locality is not None:
-                assert not m._locality.records[..., 13].any()
 
     def place(ids):
         idx.copy_(ids)
@@ -3475,7 +3547,7 @@ def perf_local_q1(rounds):
             for k, graph in graphs.items():
                 out[k].fill_(float("nan"))
                 graph.replay()
-            check()
+            check("before timing")
             # Mirror the replay order within each sample, discarding the first
             # pass. Short bursts otherwise measure changes in clock state.
             samples = []
@@ -3490,7 +3562,7 @@ def perf_local_q1(rounds):
                 if j:
                     samples.append(both)
             us = {k: statistics.median(s[k] for s in samples) for k in arms}
-            check()
+            check("after timing")
             route = arms["auto"]._locality
             selected = int(route.selected.sum())
             votes, known, total, _ = route.scores.long().unbind(-1)
@@ -3655,15 +3727,21 @@ def has_pa_kernels(gfx):
     return gfx == "gfx1250" and aiter.is_gfx1250_asm_supported()
 
 
+def _has_local_q1(*, required=False):
+    supported = aiter.PaDecodeBf16PageHomes.is_supported()
+    if not supported and (required or os.getenv("AITER_TEST_REQUIRE_LOCAL_Q1") == "1"):
+        raise RuntimeError(
+            "local Q1 required but unavailable: check gfx1250 B0+, 256 CUs, "
+            "SPX/NPS1, cluster launch support and the stream CU mask"
+        )
+    return supported
+
+
 def run_head_major(args):
     """Run the portable checks, GPU metadata on any gfx1250, and PA kernels on B0+."""
-    has_local_q1 = (
-        args.locality or not args.skip_check
-    ) and aiter.PaDecodeBf16PageHomes.is_supported()
-    if args.locality and not has_local_q1:
-        raise RuntimeError(
-            "local Q1 unavailable on the current device, partition or stream"
-        )
+    has_local_q1 = (args.locality or not args.skip_check) and _has_local_q1(
+        required=args.locality
+    )
     if not args.skip_check:
         test_local_q1_page_colors()
         if has_local_q1:
@@ -4006,7 +4084,7 @@ def test_head_major():
 
 
 def test_head_major_locality():
-    if not aiter.PaDecodeBf16PageHomes.is_supported():
+    if not _has_local_q1():
         pytest.skip("local Q1 unavailable on the current device, partition or stream")
     with torch.device("cuda"):
         check_local_q1()

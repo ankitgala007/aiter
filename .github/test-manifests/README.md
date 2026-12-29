@@ -35,6 +35,12 @@ failed as filed, at the time of selection. The selections run nightly on
 internal MI450 CI, which reports results outside this repository. Each
 manifest's header lists what was left out and why.
 
+On P1 lanes provisioned for local Q1 (gfx1250 B0+, 256 CUs, SPX/NPS1,
+cluster launch support and an unmasked stream), set `AITER_TEST_REQUIRE_LOCAL_Q1=1`
+in the runner environment. This makes `test_head_major` fail if its capability
+probe returns false. Leave it unset on mixed or A0 lanes so they still run
+the portable and metadata checks.
+
 Two cautions for a gfx1250 runner:
 
 - A kernel that never finishes can hold the GPU until the host is
