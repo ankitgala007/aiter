@@ -7,28 +7,29 @@
 
 namespace pa_q1 {
 
-constexpr int kRequiredCUs   = 256;
-constexpr int kHeads         = 4;
-constexpr int kBytesPerHead  = 16384;
-constexpr int kPlanes        = 2 * kHeads;
-constexpr int kSurveyReaders = 8;
-constexpr int kLines         = 8;
-constexpr int kSamples       = kPlanes * kLines * kSurveyReaders;
-constexpr int kSurveyPages   = 32768;
-constexpr int kMaxShards     = 32;
-constexpr int kWaveSize      = 32;
-
-constexpr int kWorkers          = kRequiredCUs;
+constexpr int kWorkers          = 256;
+constexpr int kHeads            = 4;
+constexpr int kBytesPerHead     = 16384;
+constexpr int kPlanes           = 2 * kHeads;
+constexpr int kSurveyReaders    = 8;
+constexpr int kLines            = 8;
+constexpr int kSamples          = kPlanes * kLines * kSurveyReaders;
+constexpr int kSurveyPages      = 32768;
+constexpr int kMaxShards        = 32;
+constexpr int kWaveSize         = 32;
 constexpr int kRingSlots        = 6;
 constexpr int kReadersPerWorker = 2;
 constexpr int kRecordVecs       = 4; // int4 vectors in a 64-byte worker record
 constexpr int kScoreThreads     = 128;
 constexpr int kChunks           = 4;
 constexpr int kSibling          = 64;
+constexpr int kMinRequests      = 4;
+constexpr int kMinLocalPercent  = 95;
 enum Policy
 {
     Fixed = 0,
-    Local = 1
+    Local = 1,
+    Auto  = 2
 };
 
 // Only the cold survey touches KV. Dispatch can rotate, so return the actual
@@ -93,7 +94,7 @@ __global__ void sample_pages(const uint8_t* cache,
 }
 
 // One block per (layer, logical worker). Weigh only the intersection of a
-// split with each 256-token page. Unknowns do not vote.
+// split with each 256-token page. Unknowns count against the auto threshold.
 __global__ void score_pages(const int* ptr,
                             const int4* work,
                             const int* pages,
@@ -163,16 +164,37 @@ __global__ void emit_pairs(const int4* scores,
                            int batch,
                            int4* paired,
                            int4* paired_table,
+                           int* selected,
                            int policy)
 {
     const int w = threadIdx.x, layer = blockIdx.y;
     const int4 s  = scores[layer * kWorkers + w];
     const int bad = __syncthreads_or(s.w);
-    if(layer == 0)
+    // In Q1: items - split rows + split groups = scheduled requests.
+    const int requests = info[2] - info[1] + info[3];
+    const int64_t hits = (int64_t(s.y) + abs(s.x)) / 2;
+    int64_t margin     = 100 * hits - int64_t(kMinLocalPercent) * s.z;
+    __shared__ int64_t sums[kWorkers / kWaveSize];
+    __shared__ int use_pair;
+    for(int d = kWaveSize / 2; d; d /= 2)
+        margin += __shfl_down(margin, d, kWaveSize);
+    if(w % kWaveSize == 0)
+        sums[w / kWaveSize] = margin;
+    __syncthreads();
+    if(w == 0)
     {
-        // All layers share the same page IDs and capacity.
-        if(bad && w == 0)
+        int64_t sum = 0;
+        for(auto value : sums)
+            sum += value;
+        use_pair        = !bad && (policy != Auto || (requests >= kMinRequests && sum >= 0));
+        selected[layer] = use_pair;
+        // All layers share the same page IDs and capacity. Invalid IDs must
+        // suppress both readers, including the four-head fallback.
+        if(bad && layer == 0)
             info[0] = 7;
+    }
+    if(layer == 0 && policy != Auto)
+    {
         for(int i = w; i < batch; i += kWorkers)
         {
             int4 row = table[i];
@@ -180,6 +202,7 @@ __global__ void emit_pairs(const int4* scores,
             paired_table[i] = row;
         }
     }
+    __syncthreads();
     const int first  = kReadersPerWorker * (w & ~(kSibling - 1)) + w % kSibling;
     const int parity = policy != Fixed && s.x > 0;
     for(int partner = 0; partner < kReadersPerWorker; ++partner)
@@ -191,8 +214,9 @@ __global__ void emit_pairs(const int4* scores,
         tail.z         = parity ^ partner; // Record word 6: {0,2} or {1,3}.
         dst[1]         = tail;
         dst[2]         = bad ? make_int4(0, 0, 0, 0) : records[kRecordVecs * w + 2];
-        // Word 13 is a two-arrival ticket reset by the second claimant.
-        dst[3] = make_int4(w, 0, partner, -1);
+        // Negative worker selects stock on the auto object. Word 13 is a
+        // two-arrival ticket reset by the second claimant on every launch.
+        dst[3] = make_int4(policy == Auto && !use_pair ? -1 : w, 0, partner, -1);
     }
 }
 

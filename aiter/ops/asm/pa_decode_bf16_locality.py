@@ -31,7 +31,7 @@ _AIDS = 2
 _SAMPLE_GROUPS = 2
 _MIN_LEAD_TICKS = 2
 _UNKNOWN = 2
-_POLICIES = {"fixed": 0, "local": 1}  # pa_q1::Policy
+_POLICIES = {"fixed": 0, "local": 1, "auto": 2}  # pa_q1::Policy
 
 
 @compile_ops(
@@ -61,7 +61,8 @@ def _pa_hm_local_records(
     colors: torch.Tensor,
     scores: torch.Tensor,
     records: torch.Tensor,
-    table: torch.Tensor,
+    table: torch.Tensor | None,
+    selected: torch.Tensor,
     max_batch: int,
     policy: int,
 ) -> None: ...
@@ -95,6 +96,7 @@ def _pa_hm_local_asm(
     ring_slots: int,
     fuse_mode: int,
     timeout_us: int,
+    automatic: bool,
     softmax_scale: float,
     q_scale: float,
     k_scale: float,
@@ -156,14 +158,14 @@ class PaDecodeBf16PageHomes:
 
     Survey equal-sized, 16 KiB-aligned FP8 head_major layer pools (>=1024 pages)
     once, outside graph capture. Use the ordinary metadata builder if is_supported()
-    is false. The paired kernel requires full residency and does not support
-    sliding windows or fuse_mode="off". Order only *unused* IDs before
+    is false. The paired and automatic kernels require full residency; neither
+    supports sliding windows or fuse_mode="off". Order only *unused* IDs before
     assigning slots and writing KV. Never sort an active table::
 
         homes = aiter.PaDecodeBf16PageHomes([kv0, kv1])
         free_ids = homes.order_free_pages(free_ids)
         # The allocator populates page_table from free_ids before the KV writer.
-        m = homes.metadata(page_table, max_batch=B, policy="local")
+        m = homes.metadata(page_table, max_batch=B)
         aiter.update_pa_decode_bf16_metadata_(m, lens)
         for q, kv in zip(queries, (kv0, kv1)):
             out = aiter.pa_decode_bf16(q, kv[:, 0], kv[:, 1], page_table, lens,
@@ -258,8 +260,8 @@ class PaDecodeBf16PageHomes:
         kv_indices: torch.Tensor,
         max_batch: int,
         *,
-        policy: str,
         row_stride: int | None = None,
+        policy: str = "auto",
     ) -> "PaDecodeBf16Metadata":
         """Bind a page table to an empty GPU schedule before capture.
 
@@ -268,9 +270,10 @@ class PaDecodeBf16PageHomes:
         packed by default (row_stride=0). Pass a positive row_stride for a
         flattened fixed-width table.
 
-        Both policies run the paired kernel. "local" assigns complementary
-        KV heads by each worker's majority vote over known 64-token chunks;
-        "fixed" ignores the vote for comparison. Each schedule has its
+        Auto selects head pairs per layer with >=4 scheduled requests and
+        >=95% matching 64-token chunks (unknowns count as misses), otherwise
+        the four-head loop. Local and fixed force the same paired object for
+        A/B testing, with or without the majority vote. Each schedule has its
         own merge counters. Refresh it with update_pa_decode_bf16_metadata_
         before the first launch, then once per step for all bound layers.
         """
@@ -331,7 +334,8 @@ class _PaHmLocality:
         self.row_stride = meta.row_stride
         self.cluster = meta.cluster
         self.policy = _POLICIES[policy]
-        self.variant = "q1_paired"
+        self.is_auto = policy == "auto"
+        self.variant = "q1_auto" if self.is_auto else "q1_paired"
         self.lens_ptr = None
         self.validate(meta)
         layers = len(homes.caches)
@@ -339,7 +343,10 @@ class _PaHmLocality:
         self.records = indices.new_empty(
             (layers, _READERS_PER_WORKER * _WORKERS, meta.records.size(1))
         )
-        self.paired_table = torch.empty_like(meta.request_table)
+        self.selected = indices.new_zeros((layers,))
+        self.paired_table = (
+            None if self.is_auto else torch.empty_like(meta.request_table)
+        )
 
     def validate(self, meta: "PaDecodeBf16Metadata") -> None:
         idx = self.indices
@@ -378,6 +385,7 @@ class _PaHmLocality:
             self.scores,
             self.records,
             self.paired_table,
+            self.selected,
             meta.max_batch,
             self.policy,
         )
@@ -428,7 +436,7 @@ class _PaHmLocality:
             meta.split_lse,
             meta.reduce_indptr,
             meta.reduce_partial_map,
-            self.paired_table,
+            meta.request_table if self.is_auto else self.paired_table,
             meta.counters,
             self.records[layer],
             out,
@@ -438,6 +446,7 @@ class _PaHmLocality:
             meta.ring_slots,
             fuse_mode,
             int(meta.timeout_us),
+            self.is_auto,
             *scales,
             eps,
         )

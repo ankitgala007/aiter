@@ -1520,7 +1520,8 @@ class PaDecodeBf16Metadata:
             non-zero counters (then zeroed); not CUDA-graph safe.
     status: int32 [4] status words of this metadata's launches (see pa_decode_bf16_status).
     last_launch: {"mode", "q8", "h2", "cluster", "epilogue"} of the latest launch.
-        For local Q1, "object" names the loaded paired kernel.
+        For local Q1, "object" names the loaded kernel; see pa_decode_bf16_metadata_info
+        for the actual per-layer routing decisions.
     """
 
     work_indptr: torch.Tensor
@@ -2132,11 +2133,13 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
 
     Also returns dropped, first_dropped (-1 if none), split_rows, items, groups, max_items
     (largest item count per worker) and balanced (the cost-aware fill was chosen).
-    With local Q1 metadata, status 7 indicates an invalid scheduled page (no output written).
+    With local Q1 metadata, status 7 indicates an invalid scheduled page (no
+    output written), and paired_layers reports the per-layer head-pair decisions
+    from this update, not which code object was loaded.
     """
     torch.cuda.current_stream().synchronize()
     w = metadata.info.tolist()
-    return {
+    result = {
         "status": w[0],
         "dropped": w[_PA_HM_INFO_DROPPED],
         "first_dropped": w[_PA_HM_INFO_DROPPED + 1] if w[_PA_HM_INFO_DROPPED] else -1,
@@ -2146,6 +2149,9 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
         "max_items": w[4],
         "balanced": bool(w[5]),
     }
+    if metadata._locality is not None:
+        result["paired_layers"] = metadata._locality.selected.tolist()
+    return result
 
 
 # ---------------------------------------------------------------------------
