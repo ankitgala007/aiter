@@ -380,8 +380,11 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 //       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
 //       Entry pa_decode_bf16_hm_asm.
 //   q1_auto / q1_paired: opt-in head-pair routing for full single-token decode.
+//       Each logical worker has two complementary head records. q1_paired runs
+//       one wave per group; q1_auto runs two waves and can use the four-head loop.
 //       Entry pa_decode_bf16_hm_local_asm. No change to the ordinary PS ABI.
-//   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry pa_decode_bf16_hm_swa_asm.
+//   swa_plain / swa_rs / swa_rv / swa_q4: sliding-window verify, no metadata. Entry
+//   pa_decode_bf16_hm_swa_asm.
 //
 // SP3 release sources (SHA-256 prefixes) and generator settings for these objects:
 //   main / h2: PS17  (239cad902cea), build_ps17.sh final
@@ -541,7 +544,7 @@ constexpr int64_t kMaxPsSplitRows   = int64_t(1) << 24;
 constexpr int64_t kPsCounterBytes   = 64;
 constexpr uint32_t kPsQ8Waves       = 8; // HKV_Q8W of the q8 object
 constexpr uint32_t kPsH2Waves       = 8; // h2: 4 compute waves, the producer, 3 merge waves
-constexpr int64_t kPsH2SlotBytes    = 2 * 64 * (2 * 64 + 16); // one Hkv 2 ring slot (K + V)
+constexpr int64_t kPsTwoHeadSlotBytes = 2 * kPageSize * (2 * kHeadDim + 16); // K + V, H2 or Q1 pair
 constexpr int64_t kPsStatusWords    = 4;
 constexpr int kPsMaxCluster         = 16;
 // KV layout (pa_decode_bf16_hm_asm): 256-token pages [K: kv_heads x 16 KiB][V: kv_heads x 16 KiB], every head
@@ -552,9 +555,28 @@ constexpr uint32_t kKvChunkStride = uint32_t(kPageSize * kHeadDim); // kernarg 0
 constexpr int kRecordDwords     = 16;                             // kernarg 0x78: 64 B per grid worker
 constexpr int kQ8Slots          = 6; // q8 ring slots (the only validated value)
 
+static_assert(pa_q1::kBytesPerHead == kKvHeadBytes && pa_q1::kChunks == kKvPage / kPageSize);
+static_assert(pa_q1::kRecordVecs * sizeof(int4) == kRecordDwords * sizeof(int32_t));
+static_assert(pa_q1::kHeads == 2 * pa_q1::kReadersPerWorker);
+
+int64_t device_cus(int device)
+{
+    constexpr int kCachedDevices = 64;
+    static std::atomic<int> cache[kCachedDevices]{};
+    const bool cacheable = device >= 0 && device < kCachedDevices;
+    int cus              = cacheable ? cache[device].load(std::memory_order_relaxed) : 0;
+    if(cus == 0)
+    {
+        HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+        if(cacheable)
+            cache[device].store(cus, std::memory_order_relaxed);
+    }
+    return cus;
+}
+
 // Every CU of the device is enabled in the stream's CU mask (a cluster launch on a CU-masked stream
 // may never be dispatched).
-bool stream_all_cus(hipStream_t stream)
+bool stream_all_cus(hipStream_t stream, int64_t cus)
 {
     uint32_t mask[64] = {};
     if(hipExtStreamGetCUMask(stream, 64, mask) != hipSuccess)
@@ -562,7 +584,7 @@ bool stream_all_cus(hipStream_t stream)
     int64_t bits = 0;
     for(uint32_t w : mask)
         bits += __builtin_popcount(w);
-    return bits >= (int64_t)get_num_cu_func();
+    return bits >= cus;
 }
 
 // Resolve the generated manifest only on a cache miss. All head_major variants share the same
@@ -606,7 +628,7 @@ uint32_t resident_workgroups(AiterAsmKernel* kernel, int threads, size_t lds_byt
     AITER_CHECK(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
                     &per_cu, function, threads, lds_bytes) == hipSuccess,
                 "pa_decode_bf16_hm_asm: occupancy query failed");
-    const uint32_t resident = uint32_t(per_cu) * get_num_cu_func();
+    const uint32_t resident = uint32_t(per_cu) * uint32_t(device_cus(device));
     cache.emplace(key, resident);
     return resident;
 }
@@ -1366,11 +1388,11 @@ PsShape ps_check(const char* fn,
                  int q_len,
                  int kv_heads,
                  int window_left,
-                 int ring_slots,
+                 int64_t ring_slots,
                  int pipe,
                  int fuse_mode,
                  int use_q8,
-                 int timeout_us,
+                 int64_t timeout_us,
                  int use_h2,
                  int h2_slots,
                  int cluster,
@@ -1450,6 +1472,7 @@ PsShape ps_check(const char* fn,
 // Object choice, schedule-dependent kernel arguments and the launch. `args`
 // holds every pointer / stride / scale. Returns the launch code of pa_decode_bf16_hm_asm.
 int ps_launch(const std::string& arch_id,
+              int64_t cus,
               HmPsKernelArgs& args,
               int64_t workers,
               int64_t split_rows,
@@ -1466,7 +1489,6 @@ int ps_launch(const std::string& arch_id,
               int cluster,
               hipStream_t stream)
 {
-    const int64_t cus     = (int64_t)get_num_cu_func();
     const bool pipelined  = q_len > 1 && (pipe >= 0 ? pipe != 0 : workers <= cus);
     const bool q8         = kv_heads == 4 && q_len == 8 && (use_q8 >= 0 ? use_q8 != 0 : pipelined);
     const int threads     = q8 ? int(32 * kPsQ8Waves) : 32 * q_len * kv_heads / 2;
@@ -1480,7 +1502,7 @@ int ps_launch(const std::string& arch_id,
     // ceil(workers / 2) workgroups resident; a requested wait mode the main object could not keep
     // (2 workgroups per CU not all resident) stays wait on the h2 object.
     const int h2_ring       = h2_slots ? h2_slots : 5;
-    const size_t h2_lds     = size_t(2) * h2_ring * kPsH2SlotBytes + 576;
+    const size_t h2_lds       = size_t(2) * h2_ring * kPsTwoHeadSlotBytes + 576;
     const int64_t h2_groups = (workers + 1) / 2;
     bool h2                 = false;
     AiterAsmKernel* h2_kernel = nullptr;
@@ -1506,7 +1528,7 @@ int ps_launch(const std::string& arch_id,
         if(padded <= (int64_t)resident_workgroups(h2_kernel, int(32 * kPsH2Waves), h2_lds))
             grid = padded;
     }
-    if(C && (grid % C || !stream_all_cus(stream)))
+    if(C && (grid % C || !stream_all_cus(stream, cus)))
         C = 0;
 
     HmKernelArgs& a      = args.base;
@@ -1695,24 +1717,73 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     args.gate_stride       = gate_stride_bytes(fn, gate, Q->size(0), int64_t(kv_heads) * kGqa, device);
     args.gate              = gate ? gate->data_ptr() : nullptr;
     args.eps               = eps;
-    return ps_launch(arch_id, args, shape.workers, shape.split_rows, q_len, kv_heads,
-                     ring_slots, q8_slots ? q8_slots : kQ8Slots, pipe, fuse_mode, use_q8,
-                     timeout_us, use_h2, h2_slots, cluster, stream);
+    return ps_launch(arch_id,
+                     device_cus(device),
+                     args,
+                     shape.workers,
+                     shape.split_rows,
+                     q_len,
+                     kv_heads,
+                     ring_slots,
+                     q8_slots ? q8_slots : kQ8Slots,
+                     pipe,
+                     fuse_mode,
+                     use_q8,
+                     timeout_us,
+                     use_h2,
+                     h2_slots,
+                     cluster,
+                     stream);
 }
 
 namespace {
-void check_local_q1(hipStream_t stream)
+// The physical stepping and partitions are stable for a device's lifetime.
+// A CU mask belongs to the stream and must be checked on each launch.
+const char* local_q1_unavailable(int device, hipStream_t stream)
 {
-    AITER_CHECK(get_gpu_arch() == "gfx1250" && get_num_cu_func() == pa_q1::kWorkers,
-                "local Q1 needs gfx1250 B0+ with 256 CUs");
-    require_gfx1250_asm_or_throw("pa_decode_bf16_hm_local_asm");
 #ifdef AITER_ENABLE_CLUSTER_LAUNCH
-    AITER_CHECK(stream_all_cus(stream), "local Q1 requires an unmasked stream");
+    static SynchronizedCache<int, const char*> devices;
+    const char* reason = devices.get_or_create(device, [device]() -> const char* {
+        hipDeviceProp_t props{};
+        HIP_CALL(hipGetDeviceProperties(&props, device));
+        if(gfx1250_stepping(props) != Gfx1250Stepping::B0OrLater ||
+           props.multiProcessorCount != pa_q1::kWorkers)
+            return "local Q1 requires gfx1250 B0+ with 256 CUs";
+        char bdf[64]{};
+        HIP_CALL(hipDeviceGetPCIBusId(bdf, sizeof(bdf), device));
+        for(char& c : bdf)
+            c = std::tolower(static_cast<unsigned char>(c));
+        const std::string pci = std::string("/sys/bus/pci/devices/") + bdf;
+        std::string compute, memory;
+        std::ifstream(pci + "/current_compute_partition") >> compute;
+        std::ifstream(pci + "/current_memory_partition") >> memory;
+        if(compute != "SPX" || memory != "NPS1")
+            return "local Q1 requires confirmed SPX/NPS1";
+        return nullptr;
+    });
+    if(reason)
+        return reason;
+    return stream_all_cus(stream, pa_q1::kWorkers) ? nullptr
+                                                   : "local Q1 requires an unmasked stream";
 #else
-    AITER_CHECK(false, "local Q1 requires cluster launch support");
+    return "local Q1 requires cluster launch support";
 #endif
 }
+
+void check_local_q1(int device, hipStream_t stream)
+{
+    require_gfx1250_asm_or_throw("pa_decode_bf16_hm_local_asm");
+    const char* reason = local_q1_unavailable(device, stream);
+    AITER_CHECK(!reason, reason);
+}
 } // namespace
+
+AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_supported, (hipStream_t stream), (stream))
+{
+    int device;
+    HIP_CALL(hipGetDevice(&device));
+    return is_gfx1250_asm_supported() && !local_q1_unavailable(device, stream);
+}
 
 AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     pa_decode_bf16_hm_survey,
@@ -1722,38 +1793,27 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     namespace loc = pa_q1;
     AITER_CHECK(cache && !cache->is_cpu() && cache->dtype() == AITER_DTYPE_fp8 &&
                     cache->is_contiguous() && cache->dim() == 4 && cache->size(0) > 0 &&
-                    cache->size(0) <= 32768 && cache->size(1) == 2 &&
+                    cache->size(0) <= loc::kSurveyPages && cache->size(1) == 2 &&
                     cache->size(2) == loc::kHeads && cache->size(3) == loc::kBytesPerHead &&
                     reinterpret_cast<uintptr_t>(cache->data_ptr()) % loc::kBytesPerHead == 0,
                 "local Q1 survey needs aligned FP8 [pages, 2, 4, 16384]");
     const int device = cache->device_id;
     HipDeviceGuard guard{device};
-    check_local_q1(stream);
-    hipDeviceProp_t props{};
-    HIP_CALL(hipGetDeviceProperties(&props, device));
-    AITER_CHECK(props.asicRevision >= 1 &&
-                    std::string(props.gcnArchName).find("strict") == std::string::npos,
-                "local Q1 survey requires gfx1250 B0+");
-    char bdf[64]{};
-    HIP_CALL(hipDeviceGetPCIBusId(bdf, sizeof(bdf), device));
-    for(char& c : bdf)
-        c = std::tolower(static_cast<unsigned char>(c));
-    std::string pci = std::string("/sys/bus/pci/devices/") + bdf;
-    std::string compute, memory;
-    std::ifstream(pci + "/current_compute_partition") >> compute;
-    std::ifstream(pci + "/current_memory_partition") >> memory;
-    AITER_CHECK(
-        compute == "SPX" && memory == "NPS1", "local Q1 requires confirmed SPX/NPS1 on ", bdf);
-    const unsigned pages  = cache->size(0);
-    const unsigned shards = std::clamp(pages / 256, 1u, 32u);
+    check_local_q1(device, stream);
+    const unsigned pages = cache->size(0);
     check_dev_i32(latency, "latency", device, pages * loc::kSamples);
-    check_dev_i32(location, "location", device, shards * loc::kSamples);
+    check_dev_i32(location, "location", device, loc::kSamples);
+    AITER_CHECK(location->dim() == 4 && location->size(0) > 0 &&
+                    location->size(0) <= loc::kMaxShards && location->size(1) == loc::kPlanes &&
+                    location->size(2) == loc::kLines && location->size(3) == loc::kSurveyReaders,
+                "local Q1 survey: invalid XCC sample layout");
+    const unsigned shards = location->size(0);
     for(int plane = 0; plane < loc::kPlanes; ++plane)
         for(int line = 0; line < loc::kLines; ++line)
         {
             hipLaunchKernelGGL(loc::sample_pages,
-                               dim3(shards * loc::kReaders),
-                               dim3(32),
+                               dim3(shards * loc::kSurveyReaders),
+                               dim3(loc::kWaveSize),
                                0,
                                stream,
                                static_cast<const uint8_t*>(cache->data_ptr()),
@@ -1798,7 +1858,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                 "local Q1: expected GPU metadata for 256 workers and colors [layers, pages]");
     const int64_t layers = colors->size(0);
     check_dev_i32(scores, "scores", device, layers * workers * 4);
-    check_dev_i32(records, "paired records", device, layers * workers * 2 * kRecordDwords);
+    check_dev_i32(records,
+                  "paired records",
+                  device,
+                  layers * workers * loc::kReadersPerWorker * kRecordDwords);
     check_dev_i32(selected, "selected", device, layers);
     if(policy != loc::Auto)
         check_dev_i32(table, "paired table", device, 4 * max_batch);
@@ -1896,14 +1959,13 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_asm,
 {
     constexpr const char* fn = "pa_decode_bf16_hm_local_asm";
     constexpr int workers = pa_q1::kWorkers, heads = pa_q1::kHeads;
-    AITER_CHECK(Q && out && ring_slots >= 3 && ring_slots <= 6 && timeout_us > 0 &&
-                    timeout_us <= 40000000 && (fuse_mode == 0 || fuse_mode == 1) &&
-                    std::isfinite(eps) && eps >= 0,
+    AITER_CHECK(Q && Q->is_gpu() && out && ring_slots <= pa_q1::kRingSlots &&
+                    (fuse_mode == 0 || fuse_mode == 1) && std::isfinite(eps) && eps >= 0,
                 fn,
                 ": invalid Q1 launch configuration");
     const int device = Q->device_id;
     HipDeviceGuard guard{device};
-    check_local_q1(stream);
+    check_local_q1(device, stream);
     const float scales[4] = {softmax_scale, q_scale, k_scale, v_scale};
     const PsShape shape   = ps_check(fn,
                                    Q,
@@ -1934,7 +1996,8 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_asm,
                                    kPsMaxCluster,
                                    scales);
     check_hm_kv(fn, K, V, heads, device);
-    check_dev_i32(records, "paired records", device, 2 * workers * kRecordDwords);
+    check_dev_i32(
+        records, "paired records", device, pa_q1::kReadersPerWorker * workers * kRecordDwords);
     AITER_CHECK(shape.workers == workers &&
                     (reinterpret_cast<uintptr_t>(records->data_ptr()) & 63) == 0,
                 fn,
@@ -1966,7 +2029,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_asm,
     a.chunk_stride      = kKvChunkStride;
     a.page_stride_bytes = 2 * heads * kKvHeadBytes;
     a.partial_o         = static_cast<float*>(records->data_ptr());
-    a.ring_slots        = automatic ? ring_slots : 6;
+    a.ring_slots        = automatic ? ring_slots : pa_q1::kRingSlots;
     a.log2_splits       = automatic ? workers : 0; // 0x74 bounds the auto reader's logical grid.
     args.mode           = fuse_mode;
     args.timeout        = timeout_us * 100;
@@ -1974,9 +2037,10 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(pa_decode_bf16_hm_local_asm,
     args.gate           = gate ? gate->data_ptr() : nullptr;
     args.eps            = eps;
     // Auto has two independent wave32 rings per TG, or one shared stock ring.
-    const int threads = automatic ? 64 : 32;
-    const int grid    = automatic ? workers : 2 * workers;
-    const size_t lds  = 6 * kPsH2SlotBytes * (automatic ? 2 : 1);
+    const int waves   = automatic ? pa_q1::kReadersPerWorker : 1;
+    const int threads = waves * pa_q1::kWaveSize;
+    const int grid    = pa_q1::kReadersPerWorker * workers / waves;
+    const size_t lds  = pa_q1::kRingSlots * kPsTwoHeadSlotBytes * waves;
     auto* kernel      = load_hm_kernel("gfx1250", automatic ? "q1_auto" : "q1_paired");
     AITER_CHECK(resident_workgroups(kernel, threads, lds) >= grid, fn, ": insufficient residency");
     size_t size = sizeof(args);
@@ -2056,21 +2120,6 @@ int hm_swa_default_object(int64_t batch, int64_t kv_heads, int64_t cus)
 {
     const int64_t n = batch * kv_heads;
     return 4 * n <= cus ? 3 : 2 * n <= cus ? 1 : n < cus ? 2 : 0;
-}
-
-int64_t device_cus(int device)
-{
-    constexpr int kCachedDevices = 64;
-    static std::atomic<int> cache[kCachedDevices]{};
-    const bool cacheable = device >= 0 && device < kCachedDevices;
-    int cus = cacheable ? cache[device].load(std::memory_order_relaxed) : 0;
-    if(cus == 0)
-    {
-        HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
-        if(cacheable)
-            cache[device].store(cus, std::memory_order_relaxed);
-    }
-    return cus;
 }
 
 } // namespace

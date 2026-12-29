@@ -7,18 +7,24 @@
 
 namespace pa_q1 {
 
-constexpr int kWorkers         = 256;
-constexpr int kHeads           = 4;
-constexpr int kBytesPerHead    = 16384;
-constexpr int kPlanes          = 2 * kHeads;
-constexpr int kReaders         = 8;
-constexpr int kLines           = 8;
-constexpr int kSamples         = kPlanes * kLines * kReaders;
-constexpr int kScoreThreads    = 128;
-constexpr int kChunks          = 4;
-constexpr int kSibling         = 64;
-constexpr int kMinRequests     = 4;
-constexpr int kMinLocalPercent = 95;
+constexpr int kWorkers          = 256;
+constexpr int kHeads            = 4;
+constexpr int kBytesPerHead     = 16384;
+constexpr int kPlanes           = 2 * kHeads;
+constexpr int kSurveyReaders    = 8;
+constexpr int kLines            = 8;
+constexpr int kSamples          = kPlanes * kLines * kSurveyReaders;
+constexpr int kSurveyPages      = 32768;
+constexpr int kMaxShards        = 32;
+constexpr int kWaveSize         = 32;
+constexpr int kRingSlots        = 6;
+constexpr int kReadersPerWorker = 2;
+constexpr int kRecordVecs       = 4; // int4 vectors in a 64-byte worker record
+constexpr int kScoreThreads     = 128;
+constexpr int kChunks           = 4;
+constexpr int kSibling          = 64;
+constexpr int kMinRequests      = 4;
+constexpr int kMinLocalPercent  = 95;
 enum Policy
 {
     Fixed = 0,
@@ -38,16 +44,18 @@ __global__ void sample_pages(const uint8_t* cache,
 #if defined(__gfx1250__)
     if(threadIdx.x != 0)
         return;
-    const unsigned shard = blockIdx.x / kReaders, reader = blockIdx.x % kReaders;
-    const unsigned slot = (plane * kLines + line) * kReaders + reader;
+    const unsigned shard = blockIdx.x / kSurveyReaders, reader = blockIdx.x % kSurveyReaders;
+    const unsigned slot = (plane * kLines + line) * kSurveyReaders + reader;
     unsigned se;
     asm volatile("s_sendmsg_rtn_b32 %0, sendmsg(MSG_RTN_GET_SE_AID_ID)\n\t"
                  "s_wait_kmcnt 0"
                  : "=s"(se)::"memory");
-    location[shard * kSamples + slot] = (se >> 16) & 7;
-    const unsigned offset             = plane * kBytesPerHead + (line * kReaders + reader) * 128;
-    constexpr unsigned batch          = 8;
-    const unsigned step               = gridDim.x / kReaders;
+    location[shard * kSamples + slot]   = (se >> 16) & 7;
+    constexpr unsigned cache_line_bytes = 128;
+    const unsigned offset =
+        plane * kBytesPerHead + (line * kSurveyReaders + reader) * cache_line_bytes;
+    constexpr unsigned batch = 8;
+    const unsigned step      = gridDim.x / kSurveyReaders;
     for(unsigned base = shard; base < pages; base += batch * step)
     {
         // Drain stores outside the timed interval; batch results in registers.
@@ -125,19 +133,19 @@ __global__ void score_pages(const int* ptr,
             known += chunks;
         }
     }
-    for(int delta = 16; delta; delta /= 2)
+    for(int delta = kWaveSize / 2; delta; delta /= 2)
     {
-        vote += __shfl_down(vote, delta, 32);
-        known += __shfl_down(known, delta, 32);
-        bad |= __shfl_down(bad, delta, 32);
+        vote += __shfl_down(vote, delta, kWaveSize);
+        known += __shfl_down(known, delta, kWaveSize);
+        bad |= __shfl_down(bad, delta, kWaveSize);
     }
-    __shared__ int4 waves[kScoreThreads / 32];
-    if((t & 31) == 0)
-        waves[t / 32] = make_int4(vote, known, total, bad);
+    __shared__ int4 waves[kScoreThreads / kWaveSize];
+    if(t % kWaveSize == 0)
+        waves[t / kWaveSize] = make_int4(vote, known, total, bad);
     __syncthreads();
     if(t == 0)
     {
-        for(int i = 1; i < kScoreThreads / 32; ++i)
+        for(int i = 1; i < kScoreThreads / kWaveSize; ++i)
         {
             vote += waves[i].x;
             known += waves[i].y;
@@ -166,12 +174,12 @@ __global__ void emit_pairs(const int4* scores,
     const int requests = info[2] - info[1] + info[3];
     const int64_t hits = (int64_t(s.y) + abs(s.x)) / 2;
     int64_t margin     = 100 * hits - int64_t(kMinLocalPercent) * s.z;
-    __shared__ int64_t sums[kWorkers / 32];
+    __shared__ int64_t sums[kWorkers / kWaveSize];
     __shared__ int use_pair;
-    for(int d = 16; d; d /= 2)
-        margin += __shfl_down(margin, d, 32);
-    if((w & 31) == 0)
-        sums[w / 32] = margin;
+    for(int d = kWaveSize / 2; d; d /= 2)
+        margin += __shfl_down(margin, d, kWaveSize);
+    if(w % kWaveSize == 0)
+        sums[w / kWaveSize] = margin;
     __syncthreads();
     if(w == 0)
     {
@@ -190,21 +198,22 @@ __global__ void emit_pairs(const int4* scores,
         for(int i = w; i < batch; i += kWorkers)
         {
             int4 row = table[i];
-            row.w *= 2; // Two independent one-wave workgroups per merger.
+            row.w *= kReadersPerWorker; // Two independent one-wave workgroups per merger.
             paired_table[i] = row;
         }
     }
     __syncthreads();
-    const int first  = 2 * (w & ~(kSibling - 1)) + w % kSibling;
+    const int first  = kReadersPerWorker * (w & ~(kSibling - 1)) + w % kSibling;
     const int parity = policy != Fixed && s.x > 0;
-    for(int partner = 0; partner < 2; ++partner)
+    for(int partner = 0; partner < kReadersPerWorker; ++partner)
     {
-        int4* dst = paired + 4 * (layer * 2 * kWorkers + first + partner * kSibling);
-        dst[0]    = records[4 * w];
-        int4 tail = records[4 * w + 1];
-        tail.z    = parity ^ partner; // Record word 6: {0,2} or {1,3}.
-        dst[1]    = tail;
-        dst[2]    = bad ? make_int4(0, 0, 0, 0) : records[4 * w + 2];
+        const int slot = layer * kReadersPerWorker * kWorkers + first + partner * kSibling;
+        int4* dst      = paired + kRecordVecs * slot;
+        dst[0]         = records[kRecordVecs * w];
+        int4 tail      = records[kRecordVecs * w + 1];
+        tail.z         = parity ^ partner; // Record word 6: {0,2} or {1,3}.
+        dst[1]         = tail;
+        dst[2]         = bad ? make_int4(0, 0, 0, 0) : records[kRecordVecs * w + 2];
         // Negative worker selects stock on the auto object. Word 13 is a
         // two-arrival ticket reset by the second claimant on every launch.
         dst[3] = make_int4(policy == Auto && !use_pair ? -1 : w, 0, partner, -1);
