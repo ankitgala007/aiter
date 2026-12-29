@@ -18,6 +18,19 @@ constexpr int kSurveyPages   = 32768;
 constexpr int kMaxShards     = 32;
 constexpr int kWaveSize      = 32;
 
+constexpr int kWorkers          = kRequiredCUs;
+constexpr int kRingSlots        = 6;
+constexpr int kReadersPerWorker = 2;
+constexpr int kRecordVecs       = 4; // int4 vectors in a 64-byte worker record
+constexpr int kScoreThreads     = 128;
+constexpr int kChunks           = 4;
+constexpr int kSibling          = 64;
+enum Policy
+{
+    Fixed = 0,
+    Local = 1
+};
+
 // Only the cold survey touches KV. Dispatch can rotate, so return the actual
 // XCC for each reader, not a domain inferred from blockIdx.
 __global__ void sample_pages(const uint8_t* cache,
@@ -77,6 +90,110 @@ __global__ void sample_pages(const uint8_t* cache,
         }
     }
 #endif
+}
+
+// One block per (layer, logical worker). Weigh only the intersection of a
+// split with each 256-token page. Unknowns do not vote.
+__global__ void score_pages(const int* ptr,
+                            const int4* work,
+                            const int* pages,
+                            unsigned count,
+                            const int* colors,
+                            unsigned capacity,
+                            int4* scores)
+{
+    const unsigned w = blockIdx.x, t = threadIdx.x;
+    colors += size_t(blockIdx.y) * capacity;
+    int vote = 0, known = 0, total = 0, bad = 0;
+    for(int i = ptr[w]; i < ptr[w + 1]; ++i)
+    {
+        const int4 kv        = work[2 * i + 1];
+        const unsigned first = kv.x, last = kv.y;
+        const unsigned end = (last + kChunks - 1) / kChunks;
+        if(kv.x < 0 || kv.y <= kv.x || end > count)
+        {
+            bad = 1;
+            continue;
+        }
+        total += last - first;
+        for(unsigned j = first / kChunks + t; j < end; j += kScoreThreads)
+        {
+            const unsigned page = pages[j];
+            if(page >= capacity)
+            {
+                bad = 1;
+                continue;
+            }
+            const unsigned color = colors[page];
+            if(color > 1)
+                continue;
+            const int chunks = min(kChunks * (j + 1), last) - max(kChunks * j, first);
+            vote += color ? chunks : -chunks;
+            known += chunks;
+        }
+    }
+    for(int delta = kWaveSize / 2; delta; delta /= 2)
+    {
+        vote += __shfl_down(vote, delta, kWaveSize);
+        known += __shfl_down(known, delta, kWaveSize);
+        bad |= __shfl_down(bad, delta, kWaveSize);
+    }
+    __shared__ int4 waves[kScoreThreads / kWaveSize];
+    if(t % kWaveSize == 0)
+        waves[t / kWaveSize] = make_int4(vote, known, total, bad);
+    __syncthreads();
+    if(t == 0)
+    {
+        for(int i = 1; i < kScoreThreads / kWaveSize; ++i)
+        {
+            vote += waves[i].x;
+            known += waves[i].y;
+            bad |= waves[i].w;
+        }
+        scores[blockIdx.y * kWorkers + w] = make_int4(vote, known, total, bad);
+    }
+}
+
+// One block per layer. Each pair (t,t^64) owns both head parities of the
+// original worker, independent of which hardware domain claims a slot first.
+__global__ void emit_pairs(const int4* scores,
+                           const int4* records,
+                           const int4* table,
+                           int* info,
+                           int batch,
+                           int4* paired,
+                           int4* paired_table,
+                           int policy)
+{
+    const int w = threadIdx.x, layer = blockIdx.y;
+    const int4 s  = scores[layer * kWorkers + w];
+    const int bad = __syncthreads_or(s.w);
+    if(layer == 0)
+    {
+        // All layers share the same page IDs and capacity.
+        if(bad && w == 0)
+            info[0] = 7;
+        for(int i = w; i < batch; i += kWorkers)
+        {
+            int4 row = table[i];
+            row.w *= kReadersPerWorker; // Two independent one-wave workgroups per merger.
+            paired_table[i] = row;
+        }
+    }
+    const int first  = kReadersPerWorker * (w & ~(kSibling - 1)) + w % kSibling;
+    const int parity = policy != Fixed && s.x > 0;
+    for(int partner = 0; partner < kReadersPerWorker; ++partner)
+    {
+        const int slot = layer * kReadersPerWorker * kWorkers + first + partner * kSibling;
+        int4* dst      = paired + kRecordVecs * slot;
+        dst[0]         = records[kRecordVecs * w];
+        int4 tail      = records[kRecordVecs * w + 1];
+        tail.z         = parity ^ partner; // Record word 6: {0,2} or {1,3}.
+        dst[1]         = tail;
+        dst[2]         = bad ? make_int4(0, 0, 0, 0) : records[kRecordVecs * w + 2];
+        // Word 13 is a two-arrival ticket reset by the second claimant.
+        dst[3] = make_int4(w, 0, partner, -1);
+    }
 }
 
 } // namespace pa_q1
