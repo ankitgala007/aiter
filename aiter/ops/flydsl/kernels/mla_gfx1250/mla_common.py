@@ -153,17 +153,22 @@ def wave_layout(num_q_heads, max_seqlen_q):
             f"got {num_q_heads}"
         )
     # A work item holds one planner tile, not the whole query: 64 heads take
-    # max_seqlen_q 4 as two 2-row tiles (each 128 rows, and the two share
-    # nothing but the request's KV), instead of being padded to 96 heads.
+    # max_seqlen_q 4 as two tiles of 2 rows (128 head-rows each), which share
+    # nothing but the request's KV.
     q_tile_rows = planner_q_tile_rows(num_q_heads, max_seqlen_q)
     if (
         q_tile_rows > MAX_Q_TILE_ROWS
         or num_q_heads * q_tile_rows > PLANNER_PACKED_Q_BUDGET
         or (1 < q_tile_rows < max_seqlen_q and max_seqlen_q > MAX_TILED_SEQLEN_Q)
     ):
+        longest = max(
+            q
+            for q in range(1, MAX_TILED_SEQLEN_Q + 1)
+            if planner_q_tile_rows(num_q_heads, q) <= MAX_Q_TILE_ROWS
+        )
         raise ValueError(
-            f"num_q_heads={num_q_heads} does not support max_seqlen_q="
-            f"{max_seqlen_q} (work items of {q_tile_rows} query rows)"
+            f"num_q_heads={num_q_heads} supports max_seqlen_q up to {longest}, "
+            f"got {max_seqlen_q}"
         )
     head_groups = num_q_heads // HEADS_PER_GROUP
     q_slots = 1 if q_tile_rows == 1 else 2 if q_tile_rows == 2 else 4

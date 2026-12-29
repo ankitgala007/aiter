@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -7,6 +9,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
+from .kernels.mla_gfx1250.mla_common import wave_layout
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 __all__ = [
@@ -44,6 +47,16 @@ def _require_layout(name, tensor, dtype, shape=None):
     _require(tensor.is_contiguous(), f"{name}: expected a contiguous tensor")
 
 
+@functools.cache
+def _query_is_tiled(num_q_heads, max_seqlen_q):
+    """Whether the planner cuts the query into several multi-row qo tiles.
+
+    Raises ValueError for a shape the kernel's wave layout does not hold.
+    """
+    q_tile_rows = wave_layout(num_q_heads, max_seqlen_q)[0]
+    return q_tile_rows not in (1, max_seqlen_q)
+
+
 def _validate_pagesize1_inputs(
     split_data,
     split_lse,
@@ -76,12 +89,7 @@ def _validate_pagesize1_inputs(
         f"got {num_q_heads}",
     )
     _require(max_seqlen_q >= 1, f"max_seqlen_q: expected >= 1, got {max_seqlen_q}")
-    # The kernel's own layout rule: a work item holds one planner tile of the
-    # query (see mla_common.planner_q_tile_rows), so 32 and 64 heads take
-    # queries longer than 128 / num_q_heads rows as several tiles.
-    from .kernels.mla_gfx1250.mla_common import wave_layout
-
-    wave_layout(num_q_heads, max_seqlen_q)
+    query_is_tiled = _query_is_tiled(num_q_heads, max_seqlen_q)
     _require_layout("q", q, qkv_dtype, (total_q, num_q_heads, 576))
     _require_layout("kv_buffer", kv_buffer, qkv_dtype, (None, 1, 1, 576))
     _require_layout("split_data", split_data, torch.float32, (None, num_q_heads, 512))
@@ -113,6 +121,7 @@ def _validate_pagesize1_inputs(
         max_seqlen_q,
         int(bool(causal)),
         int(final_lse is not None),
+        query_is_tiled,
     )
 
 
@@ -149,6 +158,7 @@ def _run_pagesize1(
         max_seqlen_q,
         causal,
         write_final_lse,
+        query_is_tiled,
     ) = _validate_pagesize1_inputs(
         split_data,
         split_lse,
@@ -184,14 +194,7 @@ def _run_pagesize1(
         _require_layout("g_kv_indptr", g_kv_indptr, torch.int32, (qo_indptr.numel(),))
     # A causal query cut into several qo tiles masks each row from the request's
     # last row, which the kernel reads from qo_indptr.
-    from .kernels.mla_gfx1250.mla_common import planner_q_tile_rows
-
-    tiled_causal = bool(causal) and planner_q_tile_rows(
-        num_q_heads, max_seqlen_q
-    ) not in (
-        1,
-        max_seqlen_q,
-    )
+    tiled_causal = causal and query_is_tiled
     if tiled_causal and not cp_round_robin:
         _require(
             qo_indptr is not None,

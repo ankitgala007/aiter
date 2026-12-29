@@ -4628,9 +4628,11 @@ def _mla_legacy_max_qo_tiles_per_batch(
             and effective_seqlen_qo == 1
         )
         or (
-            # Mirrors the C++ gate, which tests max_seqlen_qo rather than the
-            # sparse-collapsed length; a mismatch here would size the reduce
-            # buffers for a fold the planner does not perform.
+            # The planner's FlyDSL PS1 gate at one token; it tests max_seqlen_qo
+            # rather than the sparse-collapsed length. The planner also leaves 32
+            # and 64 heads unfolded up to 8 tokens. Dense sizing reads that from
+            # the plan; sparse sizing keeps the larger 16-head estimate, which
+            # holds a dense plan of the same step too.
             get_gfx() in ("gfx1250", "gfx1250-strict")
             and env_flag_atoi("AITER_MLA_DECODE_PS1_FLYDSL")
             and q_dtype == dtypes.fp8
@@ -4783,7 +4785,15 @@ def _mla_metadata_info_v1_cached(
     planned = sizes(
         batch_size * plan.qk_batch_ratio, max_qo_tiles_per_batch, v12_intra=True
     )
-    if legacy_tiles is None:
+    # The legacy estimate takes a FlyDSL PS1 shape it does not list as folded to
+    # 16 heads, e.g. 16 tiles a request for the two of 64 heads x 4 tokens.
+    unfolded_ps1 = (
+        _flydsl_ps1
+        and fast_mode
+        and _arch in ("gfx1250", "gfx1250-strict")
+        and plan.natively_supported
+    )
+    if legacy_tiles is None or unfolded_ps1:
         return planned
     return tuple(
         (_mla_max_shape(a[0], b[0]), a[1])
