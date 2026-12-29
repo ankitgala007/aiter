@@ -86,7 +86,8 @@ PS1_Q_SEQ_LENS = {
     # Past 128 / nhead rows the planner cuts the query into several qo tiles.
     32: (1, 2, 3, 4, 5, 6, 7, 8),
     64: (1, 2, 3, 4, 5, 6, 7, 8),
-    96: (1, 2, 3, 4, 6, 8),
+    # One query position a work item: any length.
+    96: (1, 2, 3, 4, 6, 8, 9),
     128: (1,),
 }
 # Query lengths ps1-vs-asm compares at (those ASM PS64 has kernels for).

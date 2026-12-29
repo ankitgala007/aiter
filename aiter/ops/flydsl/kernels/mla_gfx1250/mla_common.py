@@ -126,7 +126,8 @@ PV_D_TILES = V_HEAD_DIM // 16
 MAX_Q_TILE_ROWS = 4
 # Longest query a 32- or 64-head decode takes (MTP verify, draft blocks). The
 # planner cuts it into tiles that fit the budget, so this only bounds what is
-# exercised, not what the layout can hold.
+# exercised, not what the layout can hold. 96 and 128 heads are not bounded:
+# each of their work items holds one query position, whatever the length.
 MAX_TILED_SEQLEN_Q = 8
 
 
@@ -158,7 +159,7 @@ def wave_layout(num_q_heads, max_seqlen_q):
     if (
         q_tile_rows > MAX_Q_TILE_ROWS
         or num_q_heads * q_tile_rows > PLANNER_PACKED_Q_BUDGET
-        or (q_tile_rows < max_seqlen_q and max_seqlen_q > MAX_TILED_SEQLEN_Q)
+        or (1 < q_tile_rows < max_seqlen_q and max_seqlen_q > MAX_TILED_SEQLEN_Q)
     ):
         raise ValueError(
             f"num_q_heads={num_q_heads} does not support max_seqlen_q="

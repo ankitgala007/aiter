@@ -191,8 +191,8 @@ def test_gfx1250_flydsl_ps1_backend(monkeypatch):
     s = support(96, 1, flydsl_ps1=True, fast_mode=False)
     assert (s.backend, s.fold_factor) == (MlaBackend.PS1_FP8_ASM, 6)
     assert s.supported is False, s.reasons
-    # #6563: 32/64 heads also at qlen <= 4 (heads x qlen <= 128), 16 heads at
-    # qlen <= 4 only, and bf16/bf16 runs the FlyDSL JIT kernel (no asm table).
+    # #6563: 16 and 32/64 heads also take a multi-token query (16 heads at
+    # qlen <= 4 only), and bf16/bf16 runs the FlyDSL JIT kernel (no asm table).
     assert support(32, 4, flydsl_ps1=True).backend is MlaBackend.FLYDSL_PS1
     assert support(32, 4, flydsl_ps1=True).fold_factor == 1
     assert support(16, 5, flydsl_ps1=True).backend is MlaBackend.ASM
@@ -216,6 +216,31 @@ def test_gfx1250_flydsl_ps1_backend(monkeypatch):
     assert support(128, 1, flydsl_ps1=True).backend is MlaBackend.FLYDSL_PS1
     s = support(64, 1, flydsl_ps1=True, fast_mode=False)
     assert (s.backend, s.fold_factor, s.supported) == (MlaBackend.FLYDSL_PS1, 4, False)
+
+
+def test_flydsl_ps1_routes_only_what_its_launcher_takes(monkeypatch):
+    # The launcher raises on a shape its wave layout does not hold; nothing falls
+    # back from there. The header and the layout state their bounds separately.
+    from aiter.ops.flydsl.kernels.mla_gfx1250.mla_common import wave_layout
+
+    monkeypatch.setenv("AITER_MLA_DECODE_PS1_ASM", "0")
+    routed = set()
+    for n, q, dtype in itertools.product(
+        (16, 32, 64, 96, 128),
+        (*range(1, 10), 16),
+        (torch.float8_e4m3fn, torch.bfloat16),
+    ):
+        s = get_mla_decode_shape_support(
+            *(n, q, dtype, dtype),
+            arch="gfx1250",
+            enable_experimental=False,
+            flydsl_ps1=True,
+        )
+        if (s.backend, s.fold_factor) == (MlaBackend.FLYDSL_PS1, 1):
+            wave_layout(n, q)
+            routed.add((n, q))
+    assert {(16, 4), (32, 8), (64, 8), (96, 9), (96, 16), (128, 1)} <= routed
+    assert not {(16, 5), (32, 9), (64, 9)} & routed
 
 
 def test_decode_num_heads(monkeypatch):
