@@ -172,6 +172,7 @@ def test_non_persistent_asm():
 
 def test_gfx1250_flydsl_ps1_backend(monkeypatch):
     monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
+    monkeypatch.setattr(attention, "is_gfx1250_asm_supported", lambda: True)
     fp8 = torch.float8_e4m3fn
 
     def support(n, msq, **kw):
@@ -234,16 +235,14 @@ def test_decode_num_heads(monkeypatch):
             **kw,
         )
 
-    # A head count that runs is kept; one that does not pads to the next that
-    # does: 16 heads take a multi-token query on PS1 only up to qlen 4, 32/64
-    # up to qlen 8 as several qo tiles, 96 at any qlen.
+    # Kept if it runs, else padded to the next that does (PS1: 16 heads up to
+    # qlen 4, 32/64 up to qlen 8, 96 at any qlen).
     assert [heads(16, q) for q in (1, 4, 5)] == [16, 16, 32]
     assert [heads(64, q) for q in (2, 8, 9)] == [64, 64, 96]
     assert heads(65, 1) == 96
-    # A folded PS1 route does not run: fast_mode=False folds 64 heads by 4 and
-    # 96 by 6, so the first unfolded count is 128.
+    # A folded PS1 route does not count (fast_mode=False folds 64 and 96).
     assert heads(64, 1, fast_mode=False) == 128
-    # Every count it returns is one the shape query says runs.
+    # Every answer is one the shape query says runs.
     for n, q in itertools.product((1, 16, 33, 64, 96), (1, 3, 8)):
         h = heads(n, q)
         s = get_mla_decode_shape_support(
@@ -259,12 +258,36 @@ def test_decode_num_heads(monkeypatch):
             cp_round_robin=True,
         )
         assert h >= n and s.supported is not False, (n, q, h, s.reasons)
-        # It pads only onto a kernel head count, the list callers import.
         assert h == n or h in MLA_DECODE_KERNEL_HEAD_COUNTS, (n, q, h)
+
+    # HK (gfx950, experimental) ignores q/kv scales: never counted.
+    fp8 = torch.float8_e4m3fn
+    hk = {"arch": "gfx950", "enable_experimental": True}
+    s = get_mla_decode_shape_support(128, 1, fp8, fp8, **hk)
+    assert (s.backend, s.supported) == (MlaBackend.HK, None), s.reasons
+    assert get_mla_decode_num_heads(128, 1, fp8, fp8, **hk) is None
+
+    # OPUS (as in test_opus_cp): counted only where its rules accept the call.
+    monkeypatch.setenv("AITER_MLA_USE_OPUS", "1")
+    get_mla_decode_shape_support.cache_clear()
+    opus = {"cp_world_size": 4, "arch": "gfx950", "enable_experimental": False}
+    try:
+        s = get_mla_decode_shape_support(16, 1, fp8, fp8, cp_round_robin=True, **opus)
+        assert (s.backend, s.supported) == (MlaBackend.OPUS, None), s.reasons
+        assert (
+            get_mla_decode_num_heads(16, 1, fp8, fp8, cp_round_robin=True, **opus) == 16
+        )
+        for dtype, rr in ((fp8, False), (bf16, True)):
+            h = get_mla_decode_num_heads(16, 1, dtype, dtype, cp_round_robin=rr, **opus)
+            assert h is None or h > 16, (dtype, rr, h)
+    finally:
+        monkeypatch.delenv("AITER_MLA_USE_OPUS")
+        get_mla_decode_shape_support.cache_clear()
 
 
 def test_ps1_asm_cprr_kernel(monkeypatch):
     monkeypatch.delenv("AITER_MLA_DECODE_PS1_ASM", raising=False)
+    monkeypatch.setattr(attention, "is_gfx1250_asm_supported", lambda: True)
     fp8 = torch.float8_e4m3fn
 
     def support(world, rr):

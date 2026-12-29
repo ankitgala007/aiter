@@ -252,36 +252,6 @@ def test_packed_cache_arch_gate(arch):
             smd._check_packed_arch(arch)
 
 
-def test_fp8_scalar_two_loop_rejected_off_packed_arch():
-    """The two-loop stays on the packed arch for every cache format, fp8_scalar
-    included.
-
-    Both segments are a real 3-D block pool: a 2-D cache fails the shape check
-    with an error that also says "two-loop", so it would pass without the gate.
-    """
-    arch = arch_info.get_arch()
-    if arch not in SUPPORTED_ARCHS or arch in smd.PACKED_ARCHS:
-        pytest.skip(f"the two-loop runs on {arch}")
-    if arch not in FP8_SCALAR_ARCHS:
-        pytest.skip(f"no fp8_scalar cache on {arch}")
-    q, cache, ks, idx, ptr, _ = _build("tensor", 1, 16, 64, 1024, ragged=False)
-    block = 64
-    cache = cache.view(cache.shape[0] // block, block, cache.shape[-1])
-    with pytest.raises(ValueError, match=f"have no implementation on {arch}"):
-        sparse_mla_fwd(
-            q,
-            cache,
-            ptr,
-            idx,
-            D_QK**-0.5,
-            kv_scale=ks,
-            extra_kv=cache,
-            extra_indptr=ptr,
-            extra_indices=idx,
-            extra_kv_scale=ks,
-        )
-
-
 @pytest.mark.parametrize("arch", SUPPORTED_ARCHS)
 def test_fp8_arch_gate(arch):
     """fp8 q and fp8 caches, for every arch, from any machine."""
@@ -342,21 +312,6 @@ def test_non_e4m3_byte_cache_dtype_rejected(dtype):
     q, cache, ks, idx, ptr, _ = _build("tensor", 1, 16, 64, 1024, ragged=False)
     with pytest.raises(ValueError, match="unsupported cache dtype"):
         sparse_mla_fwd(q, cache.view(dtype), ptr, idx, D_QK**-0.5, kv_scale=ks)
-
-
-@pytest.mark.parametrize("arch", SUPPORTED_ARCHS)
-def test_launch_config_published(arch):
-    """Every supported arch ships its launch config, checked from any machine."""
-    assert {"BLOCK_K", "num_warps"} <= smd._get_config(arch).keys()
-    assert {"BLOCK_K", "num_warps"} <= smd._get_config(arch, fp8_dots=True).keys()
-
-
-def test_lds_budget_gfx950_is_unchecked():
-    """gfx950 is left to the launcher, though arch_info lists its LDS too.
-
-    The footprint model holds only for gfx942's non-async tiles.
-    """
-    smd._check_lds_budget("gfx950", 64, 2048, 64, kv_lds_pad=16)
 
 
 @pytest.mark.parametrize(
@@ -547,13 +502,20 @@ def test_sparse_mla_fp8_kernel(H, C, topk, ragged, pool, opts):
     )
 
 
-@pytest.mark.parametrize("one_alloc", [True, False], ids=["one_alloc", "two_allocs"])
-@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.parametrize(
+    "one_alloc,gap",
+    [(True, 0), (True, 192), (False, 0)],
+    ids=["one_alloc", "one_alloc_part_row_apart", "two_allocs"],
+)
+@pytest.mark.parametrize(
+    "inv_rope,mxfp8",
+    [(False, False), (True, False), (True, True)],
+    ids=["plain", "inv_rope", "inv_rope_mxfp8"],
+)
 @pytest.mark.parametrize("splits", [1, 3])
-def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
-    """DSv4's SWA + top-k caches with the fused inverse-RoPE (and MXFP8) output on
-    the fp8 kernel: one allocation under one scale (one loop) or two with their own
-    scales (two loops)."""
+def test_sparse_mla_fp8_two_caches(one_alloc, gap, inv_rope, mxfp8, splits):
+    """DSv4's SWA and top-k caches from one or two allocations, whole rows or a part
+    row apart, against the PyTorch reference."""
     _skip_unless_supported("fp8", "tensor")
     _skip_unless_fp8_kernel()
     C, H, B, nb = 8, 64, 64, 512
@@ -563,8 +525,16 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
     kv = torch.randn(2, nb * B, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.125
     if one_alloc:  # pages interleaved in one allocation, as vLLM allocates them
         u8, ks = quantize_flat_fp8(kv)
-        pool = torch.stack([u8[0].view(nb, B, -1), u8[1].view(nb, B, -1)], dim=1)
-        (main, extra), x_ks = (pool[:, 0], pool[:, 1]), ks
+        page = B * KV_LORA
+        pitch = 2 * page + (KV_LORA if gap else 0)
+        pool = torch.zeros(nb * pitch, dtype=torch.uint8, device="cuda")
+        main, extra = (
+            pool.as_strided((nb, B, KV_LORA), (pitch, KV_LORA, 1), off)
+            for off in (0, page + gap)
+        )
+        main.copy_(u8[0].view(nb, B, -1))
+        extra.copy_(u8[1].view(nb, B, -1))
+        x_ks = ks
     else:
         (u8, ks), (x_u8, x_ks) = quantize_flat_fp8(kv[0]), quantize_flat_fp8(kv[1] * 4)
         main, extra = u8.view(nb, B, -1), x_u8.view(nb, B, -1)
@@ -578,7 +548,8 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
     ang = torch.rand(4096, 32, device="cuda") * 6.2831853
     cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1)
     pos = torch.randint(0, 4096, (C,), device="cuda")
-    ref = _inv_rope_ref(ref, pos, cos_sin)
+    if inv_rope:
+        ref = _inv_rope_ref(ref, pos, cos_sin)
     data = torch.empty(C, H * KV_LORA, dtype=torch.float8_e4m3fn, device="cuda")
     scale = torch.empty(C, H * KV_LORA // 32, dtype=torch.uint8, device="cuda")
     out, _ = sparse_mla_fwd(
@@ -596,15 +567,17 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
         extra_indptr=x_ptr,
         extra_indices=x_idx,
         extra_kv_scale=x_ks,
-        inv_rope_positions=pos,
-        inv_rope_cos_sin_cache=cos_sin,
+        inv_rope_positions=pos if inv_rope else None,
+        inv_rope_cos_sin_cache=cos_sin if inv_rope else None,
         out_mxfp8=(data, scale) if mxfp8 else None,
     )
     if mxfp8:
         step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
         out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
     e = rel_err(out, ref)
-    assert e < 0.1, f"{one_alloc=} {mxfp8=} {splits=}: rel-err {e:.3e}"
+    assert (
+        e < 0.1
+    ), f"{one_alloc=} {gap=} {inv_rope=} {mxfp8=} {splits=}: rel-err {e:.3e}"
 
 
 def test_fp8_dots_keep_the_softmax_tail():

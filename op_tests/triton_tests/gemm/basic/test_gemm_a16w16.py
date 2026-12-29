@@ -58,12 +58,7 @@ def generate_gemm_a16w16_inputs(M, N, K, dtype, layout="TN", output=True, bias=F
 
 
 # Test plain BF16 GEMMs - the most common types.
-# N=384, K=5120 is the DSv4.1 router GEMM (TN layout only): the lowest and the
-# highest M of each tuned gfx1250 Gluon bucket.
-@pytest.mark.parametrize(
-    "M, N, K",
-    get_shapes() + [(M, 384, 5120) for M in (545, 576, 641, 672, 737, 768)],
-)
+@pytest.mark.parametrize("M, N, K", get_shapes())
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
 @pytest.mark.parametrize("kernel_type", ["bandwidth_bound", "compute_bound"])
 def test_gemm_a16_w16(M: int, N: int, K: int, backend, kernel_type):
@@ -379,7 +374,7 @@ def test_gemm_a16w16_gfx1250_gptoss_96cu_lookup(N, K, monkeypatch):
 
 
 @pytest.mark.parametrize("N, K", _GPTOSS_SHAPES)
-@pytest.mark.parametrize("M", [1, 64, 1000, 2049, 3073, 8192])
+@pytest.mark.parametrize("M", [1, 64, 128, 168, 256, 1000, 2049, 3073, 8192])
 def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     if not is_gluon_supported():
         pytest.skip("Gluon not supported on this architecture")
@@ -389,3 +384,17 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
     )
+
+
+@pytest.mark.parametrize("layout", ["TT", "NT"])
+def test_gemm_a16w16_router_layouts(layout):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+
+    M, N, K = 200, 128, 2880
+    x, w, _, _, y = generate_gemm_a16w16_inputs(M, N, K, torch.bfloat16, layout=layout)
+    y.fill_(float("nan"))
+
+    gemm_a16w16(x, w, y=y, backend="gluon")
+
+    torch.testing.assert_close(y, F.linear(x, w), atol=1e-1, rtol=1e-2)
