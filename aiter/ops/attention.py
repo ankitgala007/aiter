@@ -1094,11 +1094,6 @@ def pa_decode_bf16(
         With checks disabled, no allocation and no sync with ``metadata`` and
         ``out`` given and by-value scales (CUDA-graph safe). Check mode also
         validates the scheduled page-table entries before launching.
-      * Optional full decode locality (gfx1250 B0+, 32 Q / 4 KV): build
-        metadata with :class:`PaDecodeBf16PageHomes` before graph capture.
-        It requires ``mtp=0``, ``window_left=-1`` and ``wait`` or ``last``.
-        A scheduled page outside the table or pool leaves all output rows
-        untouched (status 7). Ordinary metadata does not survey or route pages.
       * scales: ``query_scale``/``key_scale``/``value_scale`` as Python floats
         (graph-safe) or 1-element tensors (read on the host: a GPU tensor
         syncs); None = 1. ``softmax_scale`` by value. Logit = softmax_scale *
@@ -1304,7 +1299,6 @@ _PA_HM_META_STATUS = {
     4: "work-item capacity exceeded (empty schedule)",
     6: "requests dropped (length in [1, q_len) or more pages than row_stride; their rows are "
     "not written, the other requests are computed)",
-    7: "scheduled page outside the local Q1 page table or cache (no rows written)",
 }
 _PA_HM_INFO_DROPPED = 18  # dropped requests; [19]: the first dropped request (-1: none)
 # KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
@@ -1498,8 +1492,7 @@ class PaDecodeBf16Metadata:
         records [grid_workers, 16] (q8 first-item records; None: same output, ~0.5 % slower),
         kv_indptr [max_batch + 1] (64-token chunks: 4 x cumsum(ceil(len / 256)), or 4 b row_stride
         in block-table mode), info [32] (status, split rows, items, groups, ...);
-        counters (shared by default, private for local Q1, zero between launches),
-        split_o fp16 [rows, kv_heads * 8, 64],
+        counters (shared, zero between launches), split_o fp16 [rows, kv_heads * 8, 64],
         split_lse fp32 [rows, kv_heads * 8].
     window_left: -1: items cover whole contexts (valid for any launch window); 2047: only the
         visible pages (valid only for launches with that window).
@@ -1510,7 +1503,6 @@ class PaDecodeBf16Metadata:
     Launch settings (change with dataclasses.replace):
         fuse_mode: "wait" (needs a merger in every group; GPU schedules always allow it; falls back
             to "last" when the workers cannot all be resident), "last", or "off" (timing only).
-            Local Q1 requires full residency and supports only "wait" and "last".
         timeout_us: wait-mode poll limit per merger (default 2000); after it the group's completion
             merges the whole group (correct, slower; counted in `status`).
         check: None = env AITER_PA_DECODE_BF16_CHECK (read at import); True: check table bounds and
@@ -1520,8 +1512,6 @@ class PaDecodeBf16Metadata:
             non-zero counters (then zeroed); not CUDA-graph safe.
     status: int32 [4] status words of this metadata's launches (see pa_decode_bf16_status).
     last_launch: {"mode", "q8", "h2", "cluster", "epilogue"} of the latest launch.
-        For local Q1, "object" names the loaded kernel; see pa_decode_bf16_metadata_info
-        for the actual per-layer routing decisions.
     """
 
     work_indptr: torch.Tensor
@@ -1571,7 +1561,6 @@ class PaDecodeBf16Metadata:
     _staging: torch.Tensor | None = _field(default=None, repr=False)
     _info: torch.Tensor | None = _field(default=None, repr=False)
     _pad: int = _field(default=1, repr=False)  # build-time grid padding (GPU generator)
-    _locality: _pa_hm_locality._PaHmLocality | None = _field(default=None, repr=False)
 
 
 def _pa_hm_cus(device: torch.device) -> int:
@@ -1752,8 +1741,6 @@ def _pa_hm_fill_gpu(
         meta.row_stride,
     )
     meta.batch = lens.numel()
-    if meta._locality is not None:
-        meta._locality.update(meta, lens)
 
 
 def _pa_hm_gpu_lens(context_lens, device) -> torch.Tensor:
@@ -2076,10 +2063,9 @@ def update_pa_decode_bf16_metadata_(
     no work).
       GPU generator: context_lens = device int32 [<= max_batch] (the PA launches' context_lens
         buffer; the first length <= 0 ends the batch, so CUDA-graph padding requests must have
-        length 0; num_requests (device int32 [1]) bounds it too). One scheduling kernel,
-        plus two routing kernels for all layers with local Q1 metadata, on the current stream.
-        No host sync: call it once per step before the step's PA launches, or capture it in the
-        step's graph. A request with a length in [1, q_len) (or more pages than row_stride) is
+        length 0; num_requests (device int32 [1]) bounds it too). One kernel on the current stream,
+        no host work and no sync: call it once per step before the step's PA launches, or capture it
+        in the step's graph. A request with a length in [1, q_len) (or more pages than row_stride) is
         dropped: no work, its output rows are not written, the other requests are computed; status 6
         (pa_decode_bf16_metadata_info; check=True raises). Status 1, 2 or 4 gives an empty schedule
         (no row written).
@@ -2091,8 +2077,6 @@ def update_pa_decode_bf16_metadata_(
         copy on the current stream.
     Returns `metadata`."""
     fn = "update_pa_decode_bf16_metadata_"
-    if metadata._locality is not None:
-        metadata._locality.validate(metadata)
     if metadata.generator == "gpu":
         lens = _pa_hm_gpu_lens(context_lens, metadata._buffer.device)
         if not 1 <= lens.numel() <= metadata.max_batch:
@@ -2133,13 +2117,10 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
 
     Also returns dropped, first_dropped (-1 if none), split_rows, items, groups, max_items
     (largest item count per worker) and balanced (the cost-aware fill was chosen).
-    With local Q1 metadata, status 7 indicates an invalid scheduled page (no
-    output written), and paired_layers reports the per-layer head-pair decisions
-    from this update, not which code object was loaded.
     """
     torch.cuda.current_stream().synchronize()
     w = metadata.info.tolist()
-    result = {
+    return {
         "status": w[0],
         "dropped": w[_PA_HM_INFO_DROPPED],
         "first_dropped": w[_PA_HM_INFO_DROPPED + 1] if w[_PA_HM_INFO_DROPPED] else -1,
@@ -2149,9 +2130,6 @@ def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
         "max_items": w[4],
         "balanced": bool(w[5]),
     }
-    if metadata._locality is not None:
-        result["paired_layers"] = metadata._locality.selected.tolist()
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2643,59 +2621,41 @@ def _pa_decode_bf16_head_major(
         _pa_hm_check_pages(metadata, kv_indices, K.size(0))
     before = metadata.status.tolist() if check and metadata.status is not None else None
     require_gfx1250_asm("pa_decode_bf16_asm")
-    locality = metadata._locality
-    if locality is not None:
-        code = locality.launch(
-            metadata,
-            query,
-            K,
-            V,
-            context_lens,
-            kv_indices,
-            window_left,
-            output,
-            sink,
-            gate,
-            _PA_HM_MODES[mode],
-            scales,
-            eps,
-        )
-    else:
-        code = _pa_decode_bf16_hm_asm(
-            query,
-            K,
-            V,
-            context_lens,
-            metadata.kv_indptr,
-            kv_indices,
-            metadata.work_indptr,
-            metadata.work_info,
-            metadata.split_o,
-            metadata.split_lse,
-            metadata.reduce_indptr,
-            metadata.reduce_partial_map,
-            metadata.request_table,
-            metadata.counters,
-            metadata.records,
-            output,
-            sink,
-            metadata.status,
-            gate,
-            q_len,
-            kv_heads,
-            window_left,
-            metadata.ring_slots,
-            metadata.q8_slots,
-            metadata.pipe,
-            _PA_HM_MODES[mode],
-            1 if metadata.use_q8 else 0,
-            int(metadata.timeout_us),
-            -1 if metadata.use_h2 else 0,
-            metadata.h2_slots,
-            metadata.cluster,
-            *scales,
-            eps,
-        )
+    code = _pa_decode_bf16_hm_asm(
+        query,
+        K,
+        V,
+        context_lens,
+        metadata.kv_indptr,
+        kv_indices,
+        metadata.work_indptr,
+        metadata.work_info,
+        metadata.split_o,
+        metadata.split_lse,
+        metadata.reduce_indptr,
+        metadata.reduce_partial_map,
+        metadata.request_table,
+        metadata.counters,
+        metadata.records,
+        output,
+        sink,
+        metadata.status,
+        gate,
+        q_len,
+        kv_heads,
+        window_left,
+        metadata.ring_slots,
+        metadata.q8_slots,
+        metadata.pipe,
+        _PA_HM_MODES[mode],
+        1 if metadata.use_q8 else 0,
+        int(metadata.timeout_us),
+        -1 if metadata.use_h2 else 0,
+        metadata.h2_slots,
+        metadata.cluster,
+        *scales,
+        eps,
+    )
     metadata.last_launch = {
         "mode": _PA_HM_MODE_NAMES[code & 3],
         "q8": bool(code & 4),
@@ -2703,8 +2663,6 @@ def _pa_decode_bf16_head_major(
         "cluster": (code >> 8) & 31,
         "epilogue": gate is not None,
     }
-    if locality is not None:
-        metadata.last_launch["object"] = locality.variant
     if check:
         _pa_hm_check(metadata, before)
     return out
